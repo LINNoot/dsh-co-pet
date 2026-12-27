@@ -124,6 +124,183 @@ QDialog {
 #CodexDialog {
     background-color: #FBFBFC;
 }
+
+/* ---- Settings page (native Qt, clean light theme) ---- */
+#PetSettingsTitle {
+    color: #16231D;
+    font-size: 19px;
+    font-weight: 700;
+}
+#PetConnectionLabel, #PetHintLabel {
+    color: #6A737D;
+    font-size: 12px;
+}
+#PetValueLabel {
+    color: #1F6F5C;
+    font-size: 12px;
+    font-weight: 700;
+}
+#PetStatusLabel {
+    color: #17805F;
+    font-size: 12px;
+}
+#PetDirtyLabel {
+    color: #B26A00;
+    font-size: 12px;
+}
+QDialog QLabel {
+    color: #2C3530;
+    font-size: 13px;
+}
+QTabWidget::pane {
+    border: 1px solid #E5EAE7;
+    border-radius: 10px;
+    background: #FFFFFF;
+    top: -1px;
+}
+QTabBar::tab {
+    background: #F3F6F4;
+    color: #56615A;
+    border: 1px solid #E5EAE7;
+    border-bottom: none;
+    border-top-left-radius: 8px;
+    border-top-right-radius: 8px;
+    padding: 8px 22px;
+    margin-right: 4px;
+    font-size: 13px;
+    font-weight: 600;
+}
+QTabBar::tab:selected {
+    background: #FFFFFF;
+    color: #0F766E;
+}
+QTabBar::tab:hover:!selected {
+    color: #0F766E;
+    background: #EAF4F0;
+}
+QLineEdit, QSpinBox, QComboBox {
+    background: #FFFFFF;
+    color: #1F2328;
+    border: 1px solid #D6DEDA;
+    border-radius: 7px;
+    padding: 5px 8px;
+    min-height: 22px;
+    font-size: 13px;
+}
+QLineEdit:focus, QSpinBox:focus, QComboBox:focus {
+    border: 1px solid #10A37F;
+}
+QComboBox::drop-down {
+    border: none;
+    width: 22px;
+}
+QSpinBox::up-button, QSpinBox::down-button {
+    width: 18px;
+    border: none;
+    background: transparent;
+}
+QListWidget {
+    background: #FBFCFB;
+    color: #1F2328;
+    border: 1px solid #E5EAE7;
+    border-radius: 9px;
+    padding: 5px;
+    outline: 0;
+    font-size: 13px;
+}
+QListWidget::item {
+    border-radius: 8px;
+    padding: 5px 8px;
+}
+QListWidget::item:hover {
+    background: #EEF7F3;
+}
+QListWidget::item:selected {
+    background: #DDF3EA;
+    color: #0F5F50;
+}
+QSlider::groove:horizontal {
+    height: 5px;
+    background: #E1E8E4;
+    border-radius: 3px;
+}
+QSlider::sub-page:horizontal {
+    background: #10A37F;
+    border-radius: 3px;
+}
+QSlider::handle:horizontal {
+    width: 16px;
+    height: 16px;
+    margin: -6px 0;
+    border-radius: 8px;
+    background: #FFFFFF;
+    border: 2px solid #10A37F;
+}
+QSlider::handle:horizontal:hover {
+    background: #E8F7F1;
+}
+QPushButton#PetPrimaryButton {
+    background: #10A37F;
+    color: #FFFFFF;
+    border: 1px solid #10A37F;
+    border-radius: 7px;
+    padding: 8px 16px;
+    font-size: 13px;
+    font-weight: 600;
+}
+QPushButton#PetPrimaryButton:hover { background: #0E8F6F; }
+QPushButton#PetPrimaryButton:pressed { background: #0C7A5E; }
+QPushButton#PetSecondaryButton {
+    background: #FFFFFF;
+    color: #235247;
+    border: 1px solid #CBD8D2;
+    border-radius: 7px;
+    padding: 7px 14px;
+    font-size: 13px;
+}
+QPushButton#PetSecondaryButton:hover {
+    border-color: #10A37F;
+    color: #0F766E;
+    background: #F3FBF7;
+}
+QPushButton#PetSmallButton {
+    background: transparent;
+    color: #0F766E;
+    border: 1px solid #D5E4DE;
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-size: 12px;
+}
+QPushButton#PetSmallButton:hover {
+    background: #EEF7F3;
+    border-color: #10A37F;
+}
+QPushButton#PetDangerButton {
+    background: #FFFFFF;
+    color: #B42318;
+    border: 1px solid #F1C7C2;
+    border-radius: 7px;
+    padding: 7px 14px;
+    font-size: 13px;
+}
+QPushButton#PetDangerButton:hover {
+    background: #FDECEA;
+    border-color: #E45C50;
+}
+QPushButton:disabled {
+    color: #A7B0AB;
+    border-color: #E5EAE7;
+    background: #F7F9F8;
+}
+#PetSeparator {
+    color: #E5EAE7;
+    background: #E5EAE7;
+    max-height: 1px;
+    border: none;
+}
+QCheckBox {
+    spacing: 8px;
+}
 """
 
 

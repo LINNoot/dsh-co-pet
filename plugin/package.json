@@ -1,37 +1,44 @@
 {
   "name": "dsh-pet-bridge",
-  "version": "0.2.0",
-  "description": "DeepSeek Harness 桌宠桥接插件：订阅 DSH 生命周期事件（session/event、agent/status、agents 轮询、goal/change），驱动 Codex 风格桌宠动画（UDP + 状态文件双通道）；Web GUI 侧边栏自带桌宠电源开关。",
+  "version": "0.3.0",
+  "description": "DeepSeek Harness 桌宠桥接插件：订阅 DSH 的 agent 与会话事件，经本机 TCP 长连接驱动桌宠动画；侧边栏底部提供桌宠开关。",
   "type": "module",
   "main": "index.js",
   "exports": {
     ".": "./index.js",
-    "./client": {
-      "types": "./client.d.ts",
-      "default": "./client.js"
-    },
-    "./package.json": "./package.json"
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
   },
+  "files": [
+    "index.js",
+    "channel.js",
+    "state.js",
+    "visibility.js",
+    "client.js",
+    "client.d.ts",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg"
+  ],
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
     },
     "client": {
       "inject": [
-        "@deepseek-ai/dsh-client-runtime",
         "@deepseek-ai/dsh-client-ui-slots",
-        "@deepseek-ai/dsh-client-ui-sidebar",
-        "@deepseek-ai/dsh-client-locale"
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-sidebar"
       ],
       "platform": "web"
     }
   },
-  "peerDependencies": {
-    "react": "^18.2.0",
-    "@deepseek-ai/dsh-client-ui-primitives": "^0.1.0-rc.6"
-  },
   "engines": {
-    "node": ">=20"
+    "node": ">=20",
+    "dsh": "^0.4.0-rc.1"
   },
   "license": "MIT",
   "keywords": [

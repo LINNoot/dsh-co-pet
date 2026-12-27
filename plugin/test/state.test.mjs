@@ -1,4 +1,4 @@
-// dsh-pet-bridge 状态机单测：node --test test/
+// dsh-pet-bridge 状态机单测：node test/state.test.mjs
 import test from "node:test";
 import assert from "node:assert/strict";
 import { PetBridgeState } from "../state.js";
@@ -648,4 +648,256 @@ test("最近活动顶层会话：标题跟随用 getMostRecentRootId", () => {
   // 不在顶层集合的会话不算
   state.onSessionEvent({ type: "assistant/chunk", data: {}, sessionId: "session-ghost" });
   assert.equal(state.getMostRecentRootId(), "session-a", "ghost 不在 rootAgentIds 不参与");
+});
+
+// ---------------------------------------------------------------------------
+// DSH 0.4 迁移新增行为：session/title 实时更新、assistant-stream 实时流、
+// goal/change 的 blockedReason 对象、onAgentDisposed、syncEvents 连接快照。
+// ---------------------------------------------------------------------------
+
+test("session/title：有 running 顶层会话时只跟随 running 顶层", () => {
+  const h = makeHarness();
+  const { state, events } = h.makeState();
+  state.setRootAgents(["root-a", "root-b"]);
+  state.onAgentStatus("root-a", "running");
+  // B 虽是最近有活动的顶层会话，但 A 正在运行 → B 的标题不得覆盖
+  state.onSessionEvent({ type: "tool/call", data: { name: "edit" }, sessionId: "root-b" });
+  state.onSessionEvent({
+    type: "session/title",
+    data: { title: "后台标题", messageSeqs: [1], source: { kind: "fallback" } },
+    sessionId: "root-b",
+  });
+  assert.equal(state.snapshot().taskTitle, "");
+  assert.ok(!events.some((e) => e.event === "SessionTitle"), "running 根存在时不跟随后台根标题");
+  // 正在运行的顶层会话 A 的标题实时更新并推送
+  state.onSessionEvent({
+    type: "session/title",
+    data: { title: "前台标题", messageSeqs: [2], source: { kind: "fallback" } },
+    sessionId: "root-a",
+  });
+  assert.equal(state.snapshot().taskTitle, "前台标题");
+  assert.deepEqual(events.at(-1), { event: "SessionTitle", detail: "前台标题" });
+});
+
+test("session/title：无 running 顶层时跟随最近活动顶层，后台标题不覆盖当前", () => {
+  const h = makeHarness();
+  const { state, events } = h.makeState();
+  state.setRootAgents(["root-a", "root-b"]);
+  // A 有活动 → 当前跟随 A
+  state.onSessionEvent({ type: "tool/call", data: { name: "edit" }, sessionId: "root-a" });
+  state.onSessionEvent({
+    type: "session/title",
+    data: { title: "标题 A", messageSeqs: [1], source: { kind: "fallback" } },
+    sessionId: "root-a",
+  });
+  assert.equal(state.snapshot().taskTitle, "标题 A");
+  assert.deepEqual(events.at(-1), { event: "SessionTitle", detail: "标题 A" });
+  // B 没有活动：标题事件不得把自己变成“最近活动”，也不得覆盖当前标题
+  state.onSessionEvent({
+    type: "session/title",
+    data: { title: "标题 B", messageSeqs: [1], source: { kind: "fallback" } },
+    sessionId: "root-b",
+  });
+  assert.equal(state.snapshot().taskTitle, "标题 A");
+  assert.equal(state.getMostRecentRootId(), "root-a", "标题事件不更新 rootActivity");
+  // 相同标题不重复推送
+  const before = events.length;
+  state.onSessionEvent({
+    type: "session/title",
+    data: { title: "标题 A", messageSeqs: [1], source: { kind: "fallback" } },
+    sessionId: "root-a",
+  });
+  assert.equal(events.length, before, "相同标题不重复推 SessionTitle");
+  // B 真正活动后成为最近活动顶层 → 跟随 B
+  h.advance(1000);
+  state.onSessionEvent({ type: "tool/call", data: { name: "edit" }, sessionId: "root-b" });
+  state.onSessionEvent({
+    type: "session/title",
+    data: { title: "标题 B", messageSeqs: [1], source: { kind: "fallback" } },
+    sessionId: "root-b",
+  });
+  assert.equal(state.snapshot().taskTitle, "标题 B");
+  assert.deepEqual(events.at(-1), { event: "SessionTitle", detail: "标题 B" });
+});
+
+test("agent/assistant-stream：text/reasoning delta 每段只出一次正在思考，不逐 token 写历史", () => {
+  const h = makeHarness();
+  const { state, actions } = h.makeState();
+  state.setRootAgents(["root-1"]);
+  state.onAgentStatus("root-1", "running");
+  const delta = (type) => ({ type: "chunk", chunk: { type } });
+  // start/end 与其他 chunk 类型忽略
+  state.onStream("root-1", { type: "start", attemptId: "a1", revision: 1, turn: 1, step: 1 });
+  state.onStream("root-1", { type: "end", attemptId: "a1", index: 0, outcome: { kind: "committed" } });
+  state.onStream("root-1", delta("tool-call-delta"));
+  state.onStream("root-1", { type: "chunk", chunk: { type: "usage" }, index: 0 });
+  assert.equal(actions.filter((a) => a.text === "正在思考").length, 0, "非文本/推理 delta 不出思考行");
+  // 首个文本 delta → 一次“正在思考”
+  state.onStream("root-1", delta("text-delta"));
+  assert.equal(actions.filter((a) => a.text === "正在思考").length, 1);
+  const historyAfterFirst = state.history.length;
+  for (let i = 0; i < 10; i += 1) {
+    state.onStream("root-1", delta(i % 2 === 0 ? "reasoning-delta" : "text-delta"));
+  }
+  assert.equal(actions.filter((a) => a.text === "正在思考").length, 1, "同段流只提示一次");
+  assert.equal(state.history.length, historyAfterFirst, "后续 token 不得写 history");
+  // 工具调用后新一段流再次提示一次（thinking 由 tool/call 重置）
+  state.onSessionEvent({ type: "tool/call", data: { name: "edit" }, sessionId: "root-1" });
+  state.onStream("root-1", delta("text-delta"));
+  state.onStream("root-1", delta("reasoning-delta"));
+  assert.equal(actions.filter((a) => a.text === "正在思考").length, 2);
+});
+
+test("agent/assistant-stream：子代理流只刷新活动时间，不出事件", () => {
+  const h = makeHarness();
+  const { state, events, actions } = h.makeState({ idleMs: 90000 });
+  state.setRootAgents(["root-1"]);
+  state.onSessionEvent(userMessage("开始"));
+  state.onAgentStatus("root-1", "running");
+  h.advance(60000);
+  const eventCount = events.length;
+  const actionCount = actions.length;
+  state.onStream("sub-1", { type: "chunk", chunk: { type: "text-delta" } });
+  state.onStream("sub-1", { type: "chunk", chunk: { type: "reasoning-delta" } });
+  state.onTick();
+  assert.equal(events.length, eventCount, "子代理流不出桌宠事件");
+  assert.equal(actions.length, actionCount, "子代理流不出动作行");
+  h.advance(60000);
+  state.onTick();
+  assert.ok(!events.some((e) => e.event === "idle"), "子代理流刷新了活动时间，不应触发兜底");
+  h.advance(40000);
+  state.onTick();
+  assert.equal(events.at(-1).event, "idle", "流停止后超过 idleMs 才触发极端兜底");
+});
+
+test("agent/assistant-stream：顶层新推理流会取消已挂起的完成信号", () => {
+  const h = makeHarness();
+  const { state, events } = h.makeState();
+  state.setRootAgents(["root-1"]);
+  state.onAgentStatus("root-1", "running");
+  state.onSessionEvent(turnEnd("completed"));
+  assert.ok(!events.some((e) => e.event === "done"));
+  h.advance(1000);
+  // A new model stream is real activity, not just a heartbeat: it must
+  // cancel the pending 8s celebration so an active root cannot finish early.
+  state.onStream("root-1", { type: "chunk", chunk: { type: "text-delta" } });
+  h.advance(8000);
+  assert.ok(!events.some((e) => e.event === "done"), "新 token 流应取消完成去抖");
+  assert.equal(state.snapshot().pendingComplete, false);
+});
+
+test("goal/change：blockedReason 对象取 message；旧字符串仍兼容", () => {
+  const h = makeHarness();
+  const { state, events } = h.makeState();
+  state.onSessionEvent({
+    type: "goal/change",
+    data: {
+      kind: "goal/change",
+      version: 1,
+      operation: "block",
+      roundsStarted: 3,
+      goal: {
+        objective: "迁移桥接",
+        phase: "blocked",
+        blockedReason: { code: "same-blocker", message: "同一阻塞持续 3 轮" },
+      },
+    },
+  });
+  assert.deepEqual(events.at(-1), { event: "failed", detail: "同一阻塞持续 3 轮" });
+  // 旧版字符串 blockedReason 兼容
+  state.onSessionEvent(goalChange("block", { blockedReason: "旧版字符串原因" }));
+  assert.deepEqual(events.at(-1), { event: "failed", detail: "旧版字符串原因" });
+});
+
+test("goal/change：0.4 结构（kind/version/roundsStarted）的 complete 仍触发完成", () => {
+  const h = makeHarness();
+  const { state, events } = h.makeState();
+  state.onSessionEvent({
+    type: "goal/change",
+    data: {
+      kind: "goal/change",
+      version: 1,
+      operation: "complete",
+      roundsStarted: 2,
+      goal: { id: "g1", objective: "0.4 目标", phase: "complete" },
+    },
+  });
+  h.advance(8000);
+  assert.deepEqual(events.at(-1), { event: "done", detail: "0.4 目标" });
+});
+
+test("onAgentDisposed：移除 running 集合，空时关闭门闩；未知 id 无副作用", () => {
+  const h = makeHarness();
+  const { state, events } = h.makeState();
+  state.onSessionEvent(userMessage("开始"));
+  state.onAgentStatus("a", "running");
+  state.onAgentStatus("b", "running");
+  assert.equal(events.filter((e) => e.event === "AgentStop").length, 0);
+  state.onAgentDisposed("a");
+  assert.ok(state.anyRunning, "b 仍在运行");
+  assert.equal(state.gateRunning, true);
+  assert.equal(events.filter((e) => e.event === "AgentStop").length, 0);
+  state.onAgentDisposed("b");
+  assert.ok(!state.anyRunning);
+  assert.equal(state.gateRunning, false);
+  assert.equal(events.at(-1).event, "AgentStop");
+  const before = events.length;
+  state.onAgentDisposed("unknown");
+  assert.equal(events.length, before, "未知 id 无副作用");
+  assert.equal(state.gateRunning, false);
+});
+
+test("syncEvents：纯快照（不写历史/不回调），按 mode 生成同步事件并重发标题", () => {
+  const h = makeHarness();
+  const { state, events, actions } = h.makeState();
+  // 初始 idle：仅 SessionStart
+  assert.deepEqual(state.syncEvents(), [{ event: "SessionStart", detail: "DSH 已启动" }]);
+  assert.equal(events.length, 0);
+  assert.equal(actions.length, 0);
+  // running + 标题
+  state.setRootAgents(["root-1"]);
+  state.onAgentStatus("root-1", "running");
+  state.onSessionTitle("迁移任务");
+  events.length = 0;
+  actions.length = 0;
+  const historyBefore = state.history.length;
+  assert.deepEqual(state.syncEvents(), [
+    { event: "SessionStart", detail: "DSH 已启动" },
+    { event: "AgentStart", detail: "任务进行中" },
+    { event: "SessionTitle", detail: "迁移任务" },
+  ]);
+  assert.equal(events.length, 0, "syncEvents 不调用 onEvent");
+  assert.equal(actions.length, 0, "syncEvents 不调用 onAction");
+  assert.equal(state.history.length, historyBefore, "syncEvents 不写 history");
+  // review：AgentStart + patch_apply（重放审阅态）
+  state.onSessionEvent({
+    type: "tool/result",
+    data: { meta: { diffs: [{ path: "a.js" }] } },
+    sessionId: "root-1",
+  });
+  assert.equal(state.mode, "review");
+  const reviewSnap = state.syncEvents();
+  assert.deepEqual(
+    reviewSnap.map((e) => e.event),
+    ["SessionStart", "AgentStart", "patch_apply", "SessionTitle"],
+  );
+  assert.equal(
+    reviewSnap.find((e) => e.event === "patch_apply").detail,
+    "已应用代码变更",
+  );
+  // waiting：AgentStop + SessionTitle
+  state.onSessionEvent(turnEnd("completed"));
+  assert.equal(state.mode, "waiting");
+  assert.deepEqual(
+    state.syncEvents().map((e) => e.event),
+    ["SessionStart", "AgentStop", "SessionTitle"],
+  );
+  // 无标题的新状态不包含 SessionTitle
+  const h2 = makeHarness();
+  const { state: state2 } = h2.makeState();
+  state2.onSessionEvent(turnEnd("completed"));
+  assert.deepEqual(
+    state2.syncEvents().map((e) => e.event),
+    ["SessionStart", "AgentStop"],
+  );
 });

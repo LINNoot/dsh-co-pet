@@ -14,6 +14,61 @@
 //   活动时才触发；轮次结束只进入等待态，绝不中途“庆祝”。
 // - 长时间无活动（idleMs）兜底是极端防御，触发即显式日志（暴露事件流漏洞）。
 
+/**
+ * 固定容量环形缓冲（历史诊断用）：push 为 O(1)，不会因 shift 搬移数组。
+ * 对外仍提供 length / toArray / slice，snapshot() 返回最近 20 条相同形状。
+ */
+class RingBuffer {
+  constructor(capacity) {
+    this.capacity = capacity;
+    this._items = new Array(capacity);
+    this._start = 0;
+    this.length = 0;
+  }
+
+  push(item) {
+    const writeAt = (this._start + this.length) % this.capacity;
+    this._items[writeAt] = item;
+    if (this.length < this.capacity) {
+      this.length += 1;
+    } else {
+      // 已满：覆盖最旧一项，并推进环起点。
+      this._start = (this._start + 1) % this.capacity;
+    }
+  }
+
+  at(index) {
+    const i = index < 0 ? this.length + index : index;
+    if (i < 0 || i >= this.length) return undefined;
+    return this._items[(this._start + i) % this.capacity];
+  }
+
+  /** 返回最近 limit 条（按时间升序，与 Array#slice(-limit) 同形）。 */
+  toArray(limit = this.length) {
+    const n = Math.max(0, Math.min(limit, this.length));
+    const out = new Array(n);
+    const offset = this.length - n;
+    for (let i = 0; i < n; i += 1) {
+      out[i] = this._items[(this._start + offset + i) % this.capacity];
+    }
+    return out;
+  }
+
+  slice(start = 0, end = this.length) {
+    return this.toArray().slice(start, end);
+  }
+
+  [Symbol.iterator]() {
+    let i = 0;
+    return {
+      next: () =>
+        i < this.length
+          ? { value: this.at(i++), done: false }
+          : { value: undefined, done: true },
+    };
+  }
+}
+
 const clampDetail = (text, max = 120) => {
   const s = String(text ?? "").replace(/\s+/g, " ").trim();
   return s.length > max ? s.slice(0, max) + "…" : s;
@@ -57,14 +112,11 @@ export class PetBridgeState {
       });
     this.onLog = opts.onLog ?? (() => {});
 
-    // 事件/动作历史（环形缓冲）：诊断快照用，用户复现问题时
-    // 可以从 ~/.dsh/dsh-pet-state.debug.json 直接看到插件收到了什么、发了什么。
+    // 事件/动作历史（固定容量环形缓冲，上限 40，O(1) 写入）：仅用于内存内
+    // 诊断快照（snapshot()/onSnapshot）；插件不再把快照写入任何文件。
     // kind: "event"/"action"=发出（桌宠侧）；"in"=收到（agent/status、会话事件）。
-    this.history = [];
-    const push = (entry) => {
-      this.history.push(entry);
-      if (this.history.length > 40) this.history.shift();
-    };
+    this.history = new RingBuffer(40);
+    const push = (entry) => this.history.push(entry);
     this._pushIn = (name, detail = "") => push({ ts: this.now(), kind: "in", name, detail });
     this.onEvent = (event, detail) => {
       push({ ts: this.now(), kind: "event", name: event, detail });
@@ -176,7 +228,10 @@ export class PetBridgeState {
 
   // ------------------------------------------------------------------ 输入
 
-  /** 插件启动：通知桌宠进入空闲。 */
+  /**
+   * 插件启动：通知桌宠进入空闲。保留以兼容旧调用/测试；index.js 改为在
+   * 每次连接时用 syncEvents() 发送 SessionStart，不再单独调用 onBoot()。
+   */
   onBoot() {
     this.onEvent("SessionStart", "DSH 已启动");
   }
@@ -212,20 +267,77 @@ export class PetBridgeState {
   }
 
   /**
-   * agents 服务轮询快照（index.js 每秒调用）：校正 runningAgents。
+   * agent/disposed：agent 已从注册表移除。把它从 runningAgents 清掉；
+   * 若因此没有任何 agent 在运行，则关闭运行门闩（展示态仍为 running/review
+   * 时收为 waiting 并推 AgentStop）。根集合由 index.js 另行维护。
+   * @param {string} agentId 被移除的 agent id
+   */
+  onAgentDisposed(agentId) {
+    if (typeof agentId !== "string" || !agentId) return;
+    if (this.runningAgents.delete(agentId)) {
+      this._pushIn("agent/disposed", agentId);
+    }
+    if (this.runningAgents.size === 0) {
+      this._closeGate("agent/disposed");
+    }
+  }
+
+  /**
+   * agent/assistant-stream（进程内实时 token 流）：只处理 chunk 帧里的
+   * text-delta / reasoning-delta；start/end 与其他 chunk 类型一律忽略。
    *
-   * 轮询是权威状态源——社区插件实测（dsh-kun-like-pet v4）：部分部署里
-   * agent/status 事件不流经总线（831 次观测 0 次），事件监听会永久漏掉
-   * 完成信号；即便事件可达，idle 事件也可能丢失导致"卡 running"。
+   * - 每个 delta 只刷新 lastActivityAt（O(1)，不写 history、不打日志）——
+   *   这正是旧版 30s 心跳/高频 session 事件保活想解决的问题；
+   * - 仅顶层会话每段思考流第一次出现文本/推理 delta 时，推一次
+   *   “正在思考”动作行（thinking 标志由 assistant/message、tool/call 等重置）；
+   * - 子代理（非根会话）的流只刷新活动时间，不出事件。
+   * @param {string} agentId agent.id（DSH 中与顶层会话 id 相同）
+   * @param {object} frame AssistantStreamFrame（{type:'chunk', chunk:{type,...}}）
+   */
+  onStream(agentId, frame) {
+    if (!frame || frame.type !== "chunk") return;
+    const chunkType = frame.chunk?.type;
+    if (chunkType !== "text-delta" && chunkType !== "reasoning-delta") return;
+    // 根集合尚未建立（启动早期/直接调用）时按顶层处理；已建立则只认根会话。
+    const isRoot = this.rootAgentIds.size === 0 || this.rootAgentIds.has(agentId);
+    if (!isRoot) {
+      // Subagent work keeps the safety timer alive, but does not cancel the
+      // parent's pending completion signal (same rule as old onActivity).
+      this._touch();
+      return;
+    }
+    // A root model stream is real new activity: it refreshes the idle timer
+    // AND cancels a pending completion, exactly like the legacy durable
+    // assistant/chunk event did.
+    this._activity();
+    this._defensiveRunning();
+    if (!this.thinking) {
+      this.thinking = true;
+      this.onAction("正在思考", "ok", "action");
+    }
+  }
+
+  /**
+   * agents 服务快照：按 list() 结果校正 runningAgents。
+   *
+   * 旧版 index.js 每秒轮询它作为权威状态源（弥补部分部署里
+   * agent/status 事件丢失/卡 running）。DSH 0.4 的 agent/status 是可靠
+   * 的进程内事件，新 index.js 只在启动时调用一次建立初始集合；这里保留
+   * 该方法及其默认行为（发事件、记 history）供兼容与单测。
    * 校正规则：
    *   - 轮询 running 但集合没有 → 补入（事件丢失兜底）；
    *   - 轮询 idle 但集合有 → 移除（卡 running 兜底）；
    *   - 轮询未出现的 agent → 移除（已销毁/不可见）。
+   * 新 index.js 只在启动时调用一次（不再轮询）；silent=true 表示静默初始化：
+   * 建立 running 集合/门闩但不发桌宠事件、不记 history，由连接时的
+   * syncEvents() 统一向桌宠同步。
    * @param {Array<{id?: string, status?: string}>} agents agents.list() 快照
+   * @param {{silent?: boolean}} [options]
    */
-  onAgentsSnapshot(agents) {
+  onAgentsSnapshot(agents, { silent = false } = {}) {
     if (!Array.isArray(agents)) return;
-    const seen = new Set();    for (const a of agents) {
+    const seen = new Set();
+    for (const a of agents) {
       const id = a?.id;
       if (typeof id !== "string" || !id) continue;
       seen.add(id);
@@ -234,15 +346,15 @@ export class PetBridgeState {
       if (running && !inSet) {
         const wasIdle = this.runningAgents.size === 0;
         this.runningAgents.add(id);
-        this._pushIn("poll", `${id} running（轮询补入）`);
+        if (!silent) this._pushIn("poll", `${id} running（轮询补入）`);
         this._activity();
-        this._openGate("poll");
-        if (wasIdle && !this.completed) {
+        this._openGate(silent ? "init" : "poll");
+        if (!silent && wasIdle && !this.completed) {
           this.onEvent("AgentStart", "任务进行中");
         }
       } else if (!running && inSet) {
         this.runningAgents.delete(id);
-        this._pushIn("poll", `${id} idle（轮询校正）`);
+        if (!silent) this._pushIn("poll", `${id} idle（轮询校正）`);
         if (this.runningAgents.size === 0) {
           this._closeGate("poll");
         }
@@ -252,7 +364,7 @@ export class PetBridgeState {
     for (const id of [...this.runningAgents]) {
       if (!seen.has(id)) {
         this.runningAgents.delete(id);
-        this._pushIn("poll", `${id} 消失（轮询移除）`);
+        if (!silent) this._pushIn("poll", `${id} 消失（轮询移除）`);
         if (this.runningAgents.size === 0) {
           this._closeGate("poll");
         }
@@ -261,14 +373,19 @@ export class PetBridgeState {
   }
 
   /**
-   * 顶层 agent id 集合（index.js 轮询 agents.roots() 时更新）。
-   * 会话事件路由用它判定"是否顶层会话"——比 header 判定可靠：
-   * 恢复的会话 header 可能带 origin/delegationDepth 残留，导致顶层会话
-   * 被误判为子代理（事件全部降级为 activity，AI 总结/完成永不触发）。
+   * 顶层 agent id 集合（index.js 在启动快照及 agent/created、agent/disposed
+   * 时更新）。会话事件路由用它判定"是否顶层会话"；当前 DSH 没有 roots()
+   * 运行时 API，index.js 用 header + agent 生命周期事件维护此集合。
    * @param {string[]} ids 顶层 agent id 列表
    */
   setRootAgents(ids) {
-    this.rootAgentIds = new Set(Array.isArray(ids) ? ids.filter((x) => typeof x === "string") : []);
+    this.rootAgentIds = new Set(
+      Array.isArray(ids) ? ids.filter((x) => typeof x === "string" && x) : [],
+    );
+    // 清掉已不在根集合里的活动记录，避免长期运行后 Map 无界增长。
+    for (const id of [...this.rootActivity.keys()]) {
+      if (!this.rootAgentIds.has(id)) this.rootActivity.delete(id);
+    }
   }
 
   /** 该会话 id 是否为顶层会话（运行时事实优先，header 判定由 index.js 兜底）。 */
@@ -294,21 +411,76 @@ export class PetBridgeState {
   }
 
   /**
-   * 会话标题更新（index.js 轮询 sessionTitle 服务时调用）。
+   * 该会话的标题事件是否应被跟随：
+   * - 有 running 顶层会话时，只跟随 running 顶层会话；
+   * - 否则跟随最近活动的顶层会话（getMostRecentRootId）；
+   * - 根集合尚未建立时不做限制（启动早期/直接调用兼容）。
+   * 注意：session/title 事件本身不算“活动”，不更新 rootActivity，否则后台
+   * 根会话仅凭一次标题事件就能把自己变成最近活动并覆盖当前标题。
+   * @param {string} [sessionId]
+   */
+  _shouldFollowTitle(sessionId) {
+    if (this.rootAgentIds.size === 0) return true;
+    if (typeof sessionId !== "string" || !sessionId) return false;
+    let hasRunningRoot = false;
+    for (const id of this.rootAgentIds) {
+      if (this.runningAgents.has(id)) {
+        hasRunningRoot = true;
+        break;
+      }
+    }
+    if (hasRunningRoot) {
+      return this.rootAgentIds.has(sessionId) && this.runningAgents.has(sessionId);
+    }
+    return this.getMostRecentRootId() === sessionId;
+  }
+
+  /**
+   * 会话标题更新。新流程由 session/title 事件实时驱动（onSessionEvent），
+   * 仅启动时用 sessionTitle.get(session) 读一次初始标题。
    * 气泡第一行黑体显示任务会话标题（侧边栏那个），如
    * "审查codex桌宠代码准备移植"；无标题时回退用户消息文本。
    * 标题变化时主动推 `SessionTitle` 事件给桌宠——否则新任务开始时
    * 桌宠拿到的还是上一个任务的标题（UserPromptSubmit 携带的 taskTitle
    * 可能尚未刷新），之后标题即使正确了桌宠也不会再更新。
    * @param {string} title 归一化标题（空串表示尚无标题）
+   * @param {{silent?: boolean}} [options] silent=true 时只更新内部标题，
+   *   不推 SessionTitle 事件（启动初始化用；桌宠连接时由 syncEvents() 重发）。
    */
-  onSessionTitle(title) {
+  onSessionTitle(title, { silent = false } = {}) {
     const t = String(title ?? "").trim();
     if (t && t !== this.taskTitle) {
       this.taskTitle = t;
       this._pushIn("session/title", t);
-      this.onEvent("SessionTitle", t);
+      if (!silent) this.onEvent("SessionTitle", t);
     }
+  }
+
+  /**
+   * 连接同步快照（纯方法：不写 history、不调用 onEvent/onAction）。
+   * index.js 在 PetChannel.onConnect（初次连接与每次重连）时逐条发送：
+   *   1. SessionStart（idle 基准）；
+   *   2. 按当前展示态：
+   *        running → AgentStart；
+   *        review  → AgentStart + patch_apply（恢复“已应用代码变更”的审阅态）；
+   *        waiting → AgentStop；
+   *   3. 重发 taskTitle（如有）→ SessionTitle。
+   * @returns {Array<{event: string, detail: string}>}
+   */
+  syncEvents() {
+    const out = [{ event: "SessionStart", detail: "DSH 已启动" }];
+    if (this.mode === "running") {
+      out.push({ event: "AgentStart", detail: "任务进行中" });
+    } else if (this.mode === "review") {
+      out.push({ event: "AgentStart", detail: "任务进行中" });
+      out.push({ event: "patch_apply", detail: "已应用代码变更" });
+    } else if (this.mode === "waiting") {
+      out.push({ event: "AgentStop", detail: "等待你的输入" });
+    }
+    if (this.taskTitle) {
+      out.push({ event: "SessionTitle", detail: this.taskTitle });
+    }
+    return out;
   }
 
   /** agent/error / turn/end(error) 等失败信号。 */
@@ -331,9 +503,9 @@ export class PetBridgeState {
   }
 
   /**
-   * 活动心跳（index.js 每 30 秒调用一次）：running/review 期间向桌宠
-   * 发送空 detail 的 agent_message，刷新桌宠端空闲兜底计时器——
-   * 这是原版 rollout 高频事件（token_count/reasoning 等）的 DSH 等价物。
+   * 活动心跳（兼容保留；新 index.js 不再调用——实时 token 流
+   * agent/assistant-stream 已通过 onStream 持续刷新活动时间，可靠 TCP
+   * 也不再需要保活桌宠端空闲计时器）。
    *
    * 注意：心跳**不刷新插件端 lastActivityAt**——插件端兜底只认真实
    * 会话活动（chunk/工具/回合/子代理），否则"agent 状态卡 running 但
@@ -345,9 +517,22 @@ export class PetBridgeState {
     }
   }
 
-  /** 会话事件（仅顶层会话；index.js 已过滤）。 */
+  /** 会话事件（仅顶层会话；index.js 已按根集合/header 过滤后再传入）。 */
   onSessionEvent(event) {
     const { type, data } = event;
+    if (type === "session/title") {
+      // 标题事件只更新标题：不算活动、不记 rootActivity、不刷新 lastActivityAt。
+      // 只有“应跟随”的会话（running 顶层优先，否则最近活动顶层）才能改标题，
+      // 防止后台根会话的标题事件覆盖当前气泡标题。
+      this._pushIn(
+        "session/title",
+        `${event.sessionId ?? ""} ${String(data?.title ?? "")}`.trim(),
+      );
+      if (this._shouldFollowTitle(event.sessionId)) {
+        this.onSessionTitle(data?.title);
+      }
+      return;
+    }
     this._pushIn(
       `session:${type}`,
       `${event.sessionId ?? ""} ${String(data?.reason?.kind ?? data?.name ?? data?.operation ?? "")}`.trim(),
@@ -529,7 +714,13 @@ export class PetBridgeState {
           this._armComplete(goal?.objective ?? "目标完成");
         } else if (operation === "block" || goal?.phase === "blocked") {
           this.hasActiveGoal = false;
-          this.onFailure(goal?.blockedReason ?? "目标受阻");
+          // DSH 0.4：blockedReason 是 { code, message } 对象；旧版字符串仍兼容。
+          const blockedReason = goal?.blockedReason;
+          const blockedMessage =
+            typeof blockedReason === "string"
+              ? blockedReason
+              : blockedReason?.message ?? "目标受阻";
+          this.onFailure(blockedMessage);
         } else if (operation === "create") {
           this.hasActiveGoal = true;
           this._activity();
@@ -567,7 +758,11 @@ export class PetBridgeState {
     }
   }
 
-  /** 周期心跳（每 5 秒）：空闲兜底 + 状态快照输出。 */
+  /**
+   * 周期兜底：index.js 只在极端防御场景每 60 秒调用一次（不再有 5 秒
+   * 轮询/30 秒心跳）。长时间无活动时把 running/review 收回 idle 并记日志；
+   * 末尾的 onSnapshot 仅面向内存内诊断与测试，插件不再写任何快照文件。
+   */
   onTick() {
     if (this.mode === "running" || this.mode === "review") {
       if (this.now() - this.lastActivityAt > this.idleMs) {
@@ -580,8 +775,7 @@ export class PetBridgeState {
         this.onEvent("idle", "长时间无活动");
       }
     }
-    // 诊断快照：每次 tick 都输出当前内部状态（含最近事件历史），
-    // 由 index.js 写入 ~/.dsh/dsh-pet-state.debug.json。
+    // 内存内诊断快照输出（index.js 不传 onSnapshot，因此不会产生 I/O）。
     this.onSnapshot(this.snapshot());
   }
 
@@ -602,7 +796,7 @@ export class PetBridgeState {
       taskTitle: this.taskTitle,
       lastActivityAgoMs: now - this.lastActivityAt,
       pendingComplete: Boolean(this.pendingComplete),
-      history: this.history.slice(-20),
+      history: this.history.toArray(20),
     };
   }
 

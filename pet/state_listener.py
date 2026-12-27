@@ -1,177 +1,313 @@
 # -*- coding: utf-8 -*-
-"""DSH 桌宠 — 状态监听器（DSH 版）。
+"""Event-driven bridge client for the desktop pet.
 
-接收 DSH 插件（dsh-pet-bridge）推送的状态事件，双通道：
+Protocol v2: the pet listens on loopback TCP (default 47890); the DSH plugin
+is the single client.  Both directions use newline-delimited UTF-8 JSON and
+``{"v":2,"src":"dsh-pet-bridge"}``.  UDP polling, state-file polling and
+command-file polling are gone — a dedicated selector thread wakes up only for
+actual socket bytes.
 
-1. UDP：插件向 ``127.0.0.1:<port>`` 发送 JSON ``{"event": ..., "detail": ...}``；
-2. 状态文件：插件原子写入 ``<state_file>``（默认 ``~/.dsh/dsh-pet-state.json``），
-   本模块按 ``(mtime_ns, size)`` 签名轮询（300ms）。
+Two signals are exposed:
 
-事件名不区分大小写。状态机将事件映射为动画状态并发出
-``state_changed(state, detail, source)`` / ``action_changed(text, status)`` 信号。
-
-与 Codex 版相比的修复：
-- ``agentstop`` 进入等待态而非被当作未知事件打回 idle；
-- 未知事件不再重置为 idle（忽略并记录），避免误伤；
-- 移除 Codex rollout JSONL 监听通道（DSH 会话日志为 zstd 压缩，且插件在
-  进程内订阅事件，不再需要文件轮询兜底）；
-- ``patch_apply`` 真正触发 review 状态。
+* ``behavior_changed(kind, detail, source)`` — semantic output used by the
+  current widget: ``mode:idle|running|waiting|review`` or
+  ``trigger:permission|complete|error``.  Animation row names are resolved
+  later from the user's action settings.
+* ``state_changed(state, detail, source)`` — legacy animation-ish vocabulary
+  kept for compatibility with scripts/tests written for v0.2.
 """
 from __future__ import annotations
 
 import json
-import os
+import select
+import selectors
 import socket
+import threading
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtCore import QObject, Signal
+
+from pet_log import debug_enabled, log as _log
 
 DEFAULT_PORT = 47890
-STATE_FILE = Path(os.path.expanduser("~")) / ".dsh" / "dsh-pet-state.json"
-# 空闲兜底：插件每 30s 发送活动心跳刷新本计时器，此处留足余量
-# （原版靠 rollout 高频事件保活；DSH 插件的心跳是其等价物）
-IDLE_TIMEOUT_SECONDS = 120.0
-
-
-LOG_FILE = Path(os.path.expanduser("~")) / ".dsh" / "dsh-pet.log"
-
-
-def _log(message: str):
-    """无控制台环境（pythonw）下安全地输出日志：stderr（有则写）+ 落盘文件。
-
-    桌宠运行期诊断（收到的每一条事件）都记到 ~/.dsh/dsh-pet.log，
-    排查"没反应/状态不对"时直接看该文件。
-    """
-    import sys
-
-    line = f"[{time.strftime('%H:%M:%S')}] {message}"
-    stream = sys.stderr or sys.stdout
-    if stream is not None:
-        try:
-            print(f"[dsh-pet] {line}", file=stream)
-        except Exception:
-            pass
-    try:
-        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        with open(LOG_FILE, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
-    except Exception:
-        pass
+MAX_FRAME_BYTES = 65536
+SOURCE = "dsh-pet-bridge"
 
 
 class StateListener(QObject):
-    """监听 DSH 插件推送的事件，转换为桌宠状态。"""
+    """Loopback TCP listener with event-driven delivery."""
 
-    state_changed = Signal(str, str, str)  # (state, detail, source)
+    state_changed = Signal(str, str, str)  # legacy (state, detail, source)
+    behavior_changed = Signal(str, str, str)  # (kind, detail, source)
     action_changed = Signal(str, str, str)  # (text, status, kind)
-    title_changed = Signal(str)  # 会话标题更新（插件主动推送，气泡第一行黑体）
-    visibility_changed = Signal(str)  # "show" | "hide"（Web 开关按钮控制窗口显隐）
-    quit_requested = Signal()  # 插件请求退出桌宠
+    title_changed = Signal(str)
+    visibility_changed = Signal(str)  # "show" | "hide"
+    quit_requested = Signal()
+    connection_changed = Signal(bool)
 
     def __init__(
         self,
         port: int = DEFAULT_PORT,
-        state_file=STATE_FILE,
+        state_file=None,  # deprecated, accepted for backwards compatibility
         parent=None,
+        *,
+        host: str = "127.0.0.1",
+        debug: bool | None = None,
     ):
         super().__init__(parent)
-        self._port = port
-        self._state_file = Path(state_file)
+        del state_file  # protocol v2 does not use a state file
+        if debug is not None:
+            from pet_log import configure
+
+            configure(debug)
+        self._port = int(port)
+        self._host = host
         self._mode = "idle"
-        self._last_file_signature = None
-        self._first_file_read = False  # 首次成功读到文件内容（用于忽略启动残留）
-        self._last_activity = time.monotonic()
+        self._stop = threading.Event()
+        self._client = None
+        self._client_lock = threading.Lock()
+        self._buffer = bytearray()
+        self._ever_connected = False
 
-        self._udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self._udp.bind(("127.0.0.1", port))
-        self._udp.setblocking(False)
-
-        self._timer = QTimer(self)
-        self._timer.timeout.connect(self._poll)
-        self._timer.start(300)
-
-        self._idle_timer = QTimer(self)
-        self._idle_timer.timeout.connect(self._check_idle)
-        self._idle_timer.start(5000)
-
-    # ------------------------------------------------------------------ 轮询
-
-    def _poll(self):
-        self._poll_udp()
-        self._poll_file()
-
-    def _poll_udp(self):
-        while True:
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            # Avoid two pet processes silently sharing a bound port on Windows.
             try:
-                data, _addr = self._udp.recvfrom(65535)
-            except (BlockingIOError, OSError):
-                return
-            try:
-                message = json.loads(data.decode("utf-8", errors="replace"))
-            except json.JSONDecodeError:
-                continue
-            # 只接受 dsh-pet-bridge 插件报文：旧 Codex 桌宠的 hook_notify.exe
-            # 也往本机 UDP 发事件（端口相同），必须隔离，防止状态被污染
-            if message.get("src") != "dsh-pet-bridge":
-                continue
-            event = str(message.get("event", "unknown"))
-            detail = str(message.get("detail") or message.get("payload") or "")[:200]
-            if event.strip().lower() == "action":
-                self.action_changed.emit(detail, str(message.get("status", "ok")), str(message.get("kind", "action")))
-                continue
-            self._handle(event, detail, source_channel="udp")
+                server.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except OSError:
+                pass
+        else:
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind((host, self._port))
+        server.listen(4)
+        server.setblocking(False)
+        self._server = server
+        # Self-pipe wakeup: the selector blocks indefinitely (zero idle
+        # wakeups).  close() writes one byte to wake it for orderly teardown.
+        self._wake_r, self._wake_w = socket.socketpair()
+        self._wake_r.setblocking(False)
+        self._wake_w.setblocking(False)
+        self._thread = threading.Thread(
+            target=self._serve, name="dsh-pet-bridge-ipc", daemon=True
+        )
+        self._thread.start()
+        _log(f"TCP 监听 {host}:{self._port}")
 
-    def _poll_file(self):
-        path = self._state_file
+    @property
+    def port(self) -> int:
+        """Actual bound port (useful when constructed with port 0 in tests)."""
         try:
-            stat = path.stat()
+            return int(self._server.getsockname()[1])
         except OSError:
-            self._last_file_signature = None
-            return
-        signature = (stat.st_mtime_ns, stat.st_size)
-        if signature == self._last_file_signature:
-            return
-        self._last_file_signature = signature
+            return self._port
+
+    @property
+    def connected(self) -> bool:
+        """Whether a bridge client is connected right now."""
+        with self._client_lock:
+            return self._client is not None
+
+    # ------------------------------------------------------------------ IPC
+
+    def _serve(self) -> None:
+        selector = selectors.DefaultSelector()
         try:
-            message = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            selector.register(self._server, selectors.EVENT_READ, "server")
+            selector.register(self._wake_r, selectors.EVENT_READ, "wake")
+            while not self._stop.is_set():
+                try:
+                    # No timeout: the worker sleeps until socket bytes arrive
+                    # or close() writes to the wakeup socket.
+                    events = selector.select()
+                except (OSError, ValueError):
+                    break
+                for key, _mask in events:
+                    if self._stop.is_set():
+                        break
+                    if key.data == "server":
+                        self._accept(selector)
+                    elif key.data == "wake":
+                        try:
+                            self._wake_r.recv(64)
+                        except (BlockingIOError, OSError):
+                            pass
+                    else:
+                        self._read_client(key.fileobj, selector)
+        except Exception as exc:  # defensive: a worker exception must not be silent
+            _log(f"IPC 线程异常: {exc}", force=True)
+        finally:
+            self._disconnect(selector, notify=False)
+            try:
+                selector.close()
+            except Exception:
+                pass
+
+    def _accept(self, selector) -> None:
+        try:
+            conn, _addr = self._server.accept()
+        except (BlockingIOError, OSError):
             return
-        first_read = not self._first_file_read
-        self._first_file_read = True
-        event = str(message.get("event", "unknown"))
-        detail = str(message.get("detail") or message.get("payload") or "")[:200]
+        conn.setblocking(False)
+        # A new plugin instance replaces the old connection (hot reload).
+        self._disconnect(selector, notify=False)
+        with self._client_lock:
+            self._client = conn
+        self._buffer = bytearray()
+        self._ever_connected = True
+        try:
+            selector.register(conn, selectors.EVENT_READ, "client")
+        except Exception:
+            self._disconnect(selector, notify=False)
+            return
+        self._log_debug("桥接已连接")
+        self.connection_changed.emit(True)
+
+    def _read_client(self, conn, selector) -> None:
+        try:
+            data = conn.recv(65536)
+        except BlockingIOError:
+            return
+        except OSError:
+            data = b""
+        if not data:
+            self._disconnect(selector, notify=True)
+            return
+        self._buffer.extend(data)
+        if len(self._buffer) > MAX_FRAME_BYTES:
+            self._log_debug("收到超长帧，断开连接")
+            self._disconnect(selector, notify=True)
+            self._buffer = bytearray()
+            return
+        while True:
+            newline = self._buffer.find(b"\n")
+            if newline < 0:
+                break
+            line = bytes(self._buffer[:newline])
+            del self._buffer[: newline + 1]
+            if not line.strip():
+                continue
+            self._consume_line(line)
+        if len(self._buffer) > MAX_FRAME_BYTES:
+            self._log_debug("收到超长帧，断开连接")
+            self._disconnect(selector, notify=True)
+            self._buffer = bytearray()
+
+    def _disconnect(self, selector, *, notify: bool) -> None:
+        with self._client_lock:
+            conn, self._client = self._client, None
+        if conn is None:
+            return
+        try:
+            selector.unregister(conn)
+        except Exception:
+            pass
+        try:
+            conn.close()
+        except OSError:
+            pass
+        if notify and self._ever_connected and not self._stop.is_set():
+            self._log_debug("桥接已断开")
+            self.connection_changed.emit(False)
+            if self._mode != "idle":
+                self._handle("idle", "连接已断开", "system")
+
+    def _consume_line(self, line: bytes) -> None:
+        try:
+            message = json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return
+        if not isinstance(message, dict) or message.get("src") != SOURCE:
+            return
+        event = message.get("event")
+        if not isinstance(event, str) or not event.strip():
+            return
+        detail = message.get("detail") or message.get("payload") or ""
+        detail = str(detail)[:200]
         if event.strip().lower() == "action":
-            self.action_changed.emit(detail, str(message.get("status", "ok")), str(message.get("kind", "action")))
+            status = str(message.get("status", "ok"))
+            kind = str(message.get("kind", "action"))
+            self.action_changed.emit(detail, status, kind)
             return
-        self._handle(event, detail, source_channel="file", first_file_read=first_read)
+        self._handle(event, detail, source_channel="tcp")
 
-    # ------------------------------------------------------------------ 状态机
+    def send_command(self, command: str, **extra) -> bool:
+        """Send a JSON-line command back to the connected DSH bridge."""
+        payload = {"v": 2, "src": SOURCE, "command": str(command), "ts": time.time()}
+        payload.update(extra)
+        data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        with self._client_lock:
+            conn = self._client
+            if conn is None:
+                return False
+            try:
+                conn.sendall(data)
+                return True
+            except OSError:
+                return False
 
-    def _handle(self, event: str, detail: str, source_channel: str = "udp", first_file_read: bool = False):
+    # ------------------------------------------------------------- behaviour
+
+    @staticmethod
+    def _log_debug(message: str) -> None:
+        if debug_enabled():
+            _log(message)
+
+    def _emit_mode(self, mode: str, detail: str, source: str, legacy_state: str | None = None,
+                   *, legacy_detail: str | None = None, legacy_source: str | None = None) -> None:
+        self._mode = mode
+        self.behavior_changed.emit(
+            f"mode:{mode}",
+            detail if legacy_detail is None else legacy_detail,
+            source,
+        )
+        self.state_changed.emit(
+            legacy_state or mode,
+            detail if legacy_detail is None else legacy_detail,
+            legacy_source or source,
+        )
+
+    def _emit_trigger(
+        self,
+        trigger: str,
+        mode: str,
+        detail: str,
+        *,
+        legacy_state: str,
+        legacy_detail: str,
+        legacy_source: str,
+    ) -> None:
+        self._mode = mode
+        self.behavior_changed.emit(f"mode:{mode}", detail, "activity")
+        self.behavior_changed.emit(f"trigger:{trigger}", detail, "activity")
+        self.state_changed.emit(legacy_state, legacy_detail, legacy_source)
+
+    def _handle(
+        self,
+        event: str,
+        detail: str,
+        source_channel: str = "tcp",
+        first_file_read: bool = False,
+    ) -> None:
         key = event.strip().lower()
-        _log(f"收到事件: {event!r} detail={detail[:40]!r} 通道={source_channel} 首次文件读={first_file_read}")
+        self._log_debug(
+            f"收到事件: {event!r} detail={detail[:40]!r} 通道={source_channel} 首次文件读={first_file_read}"
+        )
 
-        if key in ("sessionstart",):
-            self._mode = "idle"
-            self.state_changed.emit("idle", detail, "session")
+        if key == "sessionstart":
+            self._emit_mode("idle", detail, "session")
             return
 
         if key in ("userpromptsubmit", "prompt"):
-            self._mode = "running"
-            self._last_activity = time.monotonic()
-            self.state_changed.emit("running", detail, "user")
+            self._emit_mode("running", detail, "user")
             return
 
         if key in ("sessiontitle", "session/title"):
-            # 会话标题更新（插件主动推送）：只更新标题，不改变动画状态
             self.title_changed.emit(detail)
             return
 
-        if key in ("patch_apply",):
-            self._mode = "review"
-            self._last_activity = time.monotonic()
-            self.state_changed.emit("review", detail, "review")
+        if key == "patch_apply":
+            self._emit_mode("review", detail, "review")
             return
 
         if key in (
@@ -183,79 +319,91 @@ class StateListener(QObject):
             "agent_message",
             "tooluse",
         ):
-            self._mode = "running"
-            self._last_activity = time.monotonic()
-            self.state_changed.emit("running", detail, "activity")
+            self._emit_mode("running", detail, "activity")
             return
 
-        if key in ("agentstop",):
-            # 轮次结束：进入等待态（等待你的输入），但绝不触发“完成”动画；
-            # 真正的完成由插件在目标完成 + 静默去抖后发送 done/stop。
-            self._mode = "waiting"
-            self._last_activity = time.monotonic()
-            self.state_changed.emit("waiting", detail, "activity")
+        if key == "agentstop":
+            self._emit_mode("waiting", detail, "activity")
             return
 
         if key in ("permissionrequest", "approval", "waiting"):
-            self._mode = "waiting"
-            self.state_changed.emit("jumping", "once:waiting", "activity")
+            self._emit_trigger(
+                "permission",
+                "waiting",
+                detail,
+                legacy_state="jumping",
+                legacy_detail="once:waiting",
+                legacy_source="activity",
+            )
             return
 
         if key in ("deny", "rejected", "denied"):
-            self._mode = "idle"
-            self.state_changed.emit("idle", detail, "system")
+            self._emit_mode("idle", detail, "system")
             return
 
         if key in ("failed", "error"):
-            self._mode = "idle"
-            self.state_changed.emit("failed", "once:idle", "error")
+            self._emit_trigger(
+                "error",
+                "idle",
+                detail,
+                legacy_state="failed",
+                legacy_detail="once:idle",
+                legacy_source="error",
+            )
             return
 
         if key in ("stop", "sessionend", "done"):
-            self._mode = "waiting"
-            self.state_changed.emit("waving", "once:waiting", "complete")
+            self._emit_trigger(
+                "complete",
+                "waiting",
+                detail,
+                legacy_state="waving",
+                legacy_detail="once:waiting",
+                legacy_source="complete",
+            )
             return
 
-        if key in ("idle",):
-            self._mode = "idle"
-            self.state_changed.emit("idle", detail, "system")
+        if key == "idle":
+            self._emit_mode("idle", detail, "system")
             return
 
         if key in ("pet/visibility", "petvisibility", "visibility"):
-            # Web GUI 开关按钮：窗口显示/隐藏（不改变动画状态）
             cmd = detail.strip().lower()
             if cmd in ("show", "hide"):
                 self.visibility_changed.emit(cmd)
             else:
-                _log(f"忽略未知可见性指令: {detail!r}")
+                self._log_debug(f"忽略未知可见性指令: {detail!r}")
             return
 
         if key in ("pet/quit", "petquit", "quit"):
-            # 启动保护：进程刚启动时第一次文件轮询读到的 quit 是
-            # 上次关闭时留在状态文件里的残留（插件已尽力覆盖，这里是
-            # 双保险）——若响应它，桌宠会"闪一下就退出，怎么点都不行"。
-            if source_channel == "file" and first_file_read:
-                _log("忽略启动时状态文件中的残留 quit 事件")
-                return
+            # Protocol v2 is connection-scoped: a real, freshly received quit
+            # cannot be a stale file left over from a previous shutdown.
             self.quit_requested.emit()
             return
 
-        # 未知事件：忽略（不再重置为 idle）
-        _log(f"忽略未知事件: {event!r}")
+        self._log_debug(f"忽略未知事件: {event!r}")
 
-    def _check_idle(self):
-        if self._mode in ("running", "review"):
-            if time.monotonic() - self._last_activity > IDLE_TIMEOUT_SECONDS:
-                self._mode = "idle"
-                _log(f"空闲兜底触发: mode={self._mode}, 距上次事件 {time.monotonic() - self._last_activity:.0f}s")
-                self.state_changed.emit("idle", "idle-timeout", "system")
+    # ------------------------------------------------------------------ close
 
-    # ------------------------------------------------------------------ 外部
-
-    def close(self):
-        self._timer.stop()
-        self._idle_timer.stop()
+    def close(self) -> None:
+        self._stop.set()
         try:
-            self._udp.close()
-        except OSError:
+            self._wake_w.send(b"x")
+        except (OSError, AttributeError):
             pass
+        thread = getattr(self, "_thread", None)
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=1.0)
+        with self._client_lock:
+            conn, self._client = self._client, None
+        for sock in (
+            conn,
+            getattr(self, "_server", None),
+            getattr(self, "_wake_r", None),
+            getattr(self, "_wake_w", None),
+        ):
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass

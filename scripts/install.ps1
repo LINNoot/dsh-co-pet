@@ -33,6 +33,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
+$distExe = Join-Path $RepoRoot "dist\DshPet.exe"
 
 # pnpm 可能只装在用户级 npm 全局目录（未入 PATH）
 if (-not (Get-Command pnpm -ErrorAction SilentlyContinue)) {
@@ -79,10 +80,7 @@ $hasExe = $false
 if ($PetExe -and (Test-Path $PetExe)) {
     $hasExe = $true
     Write-Host "    [OK] 桌宠 exe（-PetExe）: $PetExe" -ForegroundColor Green
-} elseif (Test-Path (Join-Path $InstallPetTo "DshPet.exe")) {
-    $hasExe = $true
-    Write-Host "    [OK] 桌宠 exe（部署目录已有）" -ForegroundColor Green
-} elseif (Test-Path (Join-Path $RepoRoot "dist\DshPet.exe")) {
+} elseif (Test-Path $distExe) {
     $hasExe = $true
     Write-Host "    [OK] 桌宠 exe（仓库 dist/）" -ForegroundColor Green
 } else {
@@ -114,7 +112,11 @@ Write-Host "    前置检查通过，继续安装…" -ForegroundColor Green
 # ---------- 1. 部署桌宠 ----------
 Write-Step "部署桌宠到 $InstallPetTo"
 New-Item -ItemType Directory -Force -Path $InstallPetTo | Out-Null
-foreach ($name in @("pet_app.py", "state_listener.py", "pet_loader.py", "pet_style.py", "requirements.txt")) {
+foreach ($name in @(
+    "pet_app.py", "state_listener.py", "pet_loader.py", "pet_style.py",
+    "pet_log.py", "pet_config.py", "animation_model.py", "pet_settings.py",
+    "requirements.txt"
+)) {
     Copy-Item (Join-Path $PetDir $name) $InstallPetTo -Force
 }
 foreach ($dir in @("assets", "fonts")) {
@@ -142,11 +144,10 @@ if (Test-Path $petsSrc) {
 }
 $petConfig = Join-Path $InstallPetTo "pet_config.json"
 if (-not (Test-Path $petConfig)) {
-    Write-Utf8NoBom $petConfig '{"pet": null, "scale": 1.0, "fps": 10, "port": 47890, "always_on_top": true, "show_status_text": false, "show_bubble": true}'
+    Write-Utf8NoBom $petConfig '{"version": 2, "pet": null, "scale": 1.0, "opacity": 1.0, "port": 47890, "always_on_top": true, "auto_edge": false, "click_action": "none", "hover_action": "waving", "muted": true, "show_status_text": false, "show_bubble": true}'
 }
 
 # 构建产物（dist/DshPet.exe）存在时自动复制到部署目录（优先使用打包版）
-$distExe = Join-Path $RepoRoot "dist\DshPet.exe"
 if (Test-Path $distExe) {
     Copy-Item $distExe $InstallPetTo -Force
     Write-Host "    已复制构建产物: $(Get-Item (Join-Path $InstallPetTo 'DshPet.exe') | Select-Object -ExpandProperty LastWriteTime)"
@@ -164,7 +165,7 @@ if ($PetExe -and $PetExe -notmatch "pythonw" -and (Test-Path $PetExe)) {
 }
 if (-not $PetExe) {
     $built = Join-Path $InstallPetTo "DshPet.exe"
-    if (Test-Path $built) {
+    if (Test-Path $distExe) {
         $PetExe = $built
     } else {
         # 尝试自动构建（需要 Python 3.11+）

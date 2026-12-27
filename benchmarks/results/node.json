@@ -1,0 +1,61 @@
+{
+    "environment":  {
+                        "node":  "v24.14.1",
+                        "events":  300,
+                        "runs":  5,
+                        "baseline_commit":  "b394cdacca07526a36a36373cb11bec603b74651"
+                    },
+    "channel":  {
+                    "old":  {
+                                "variant":  "old_udp_statefile",
+                                "events":  300,
+                                "runs":  5,
+                                "samples_ms":  [
+                                                   186.239,
+                                                   224.198,
+                                                   177.958,
+                                                   183.008,
+                                                   226.122
+                                               ],
+                                "median_total_ms":  186.239,
+                                "events_per_second":  1611,
+                                "us_per_event":  620.8
+                            },
+                    "new":  {
+                                "variant":  "new_tcp",
+                                "events":  300,
+                                "runs":  5,
+                                "samples_ms":  [
+                                                   5.297,
+                                                   5.576,
+                                                   4.609,
+                                                   3.997,
+                                                   4.542
+                                               ],
+                                "median_total_ms":  4.609,
+                                "events_per_second":  65083,
+                                "us_per_event":  15.36
+                            },
+                    "throughput_ratio":  40.4
+                },
+    "idle_timers":  {
+                        "old":  {
+                                    "root":  "C:\\Users\\888888\\Desktop\\deepseek-harness-work_space\\_baseline\\dsh-co-pet",
+                                    "intervals_ms":  [
+                                                         5000,
+                                                         1000,
+                                                         30000,
+                                                         500
+                                                     ],
+                                    "callbacks_per_second":  3.2333
+                                },
+                        "new":  {
+                                    "root":  "C:\\Users\\888888\\Desktop\\deepseek-harness-work_space\\dsh-co-pet",
+                                    "intervals_ms":  [
+                                                         60000
+                                                     ],
+                                    "callbacks_per_second":  0.0167
+                                },
+                        "callback_rate_ratio":  193.6
+                    }
+}

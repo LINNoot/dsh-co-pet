@@ -5,14 +5,16 @@
 #   - id: pet-bridge
 #     config:
 #       petPath: 'C:/tools/dsh-pet/DshPet.exe'
+#
+# 注意：旧版的 stateFile / debugStateFile 已废弃并被移除。自 0.3.0 起插件
+# 不再写任何状态文件或调试快照，全部事件经本机 TCP 长连接发给桌宠进程
+# （桌宠进程是 127.0.0.1 上的 TCP 服务端）；旧配置项即使保留也会被忽略。
 - insert:
     - id: pet-bridge
       name: 'dsh-pet-bridge'
       config:
-        # 桌宠 UDP 监听端口（与 pet_config.json 的 port 一致）
+        # 桌宠进程的本地 TCP 监听端口（与 pet_config.json 的 port 一致）
         port: 47890
-        # 状态文件（默认 ~/.dsh/dsh-pet-state.json）
-        stateFile: '~/.dsh/dsh-pet-state.json'
         # 随 DSH 启动桌宠的可执行文件路径；留空则仅当设置了环境变量
         # DSH_PET_PATH 时生效。开发模式（pythonw 直启 pet_app.py）请同时
         # 提供 petArgs: ['<绝对路径>/pet_app.py']

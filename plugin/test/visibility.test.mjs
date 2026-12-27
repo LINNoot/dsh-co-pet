@@ -12,17 +12,23 @@ fs.mkdirSync(TMP, { recursive: true });
 // 测试结束清理临时目录（含 .tmp_test 父目录），不残留垃圾
 process.on("exit", () => fs.rmSync(path.join(HERE, ".tmp_test"), { recursive: true, force: true }));
 
-function makeVis({ file, initial, spawn } = {}) {
+function makeVis({ file, initial, spawn, terminate, delivered = false } = {}) {
   const sent = [];
   const logs = [];
   const spawned = [];
   const vis = new PetVisibility({
     file: file ?? path.join(TMP, "visibility.json"),
-    channel: { send: (event, detail) => sent.push({ event, detail }) },
+    channel: {
+      send: (event, detail) => {
+        sent.push({ event, detail });
+        return delivered;
+      },
+    },
     spawn: spawn ?? (() => {
       spawned.push(1);
       return {};
     }),
+    terminate: terminate ?? (() => {}),
     onLog: (m) => logs.push(m),
   });
   if (initial !== undefined) vis.enabled = initial;
@@ -45,16 +51,14 @@ test("setEnabled(true) → 持久化 + 启动桌宠进程", () => {
   assert.equal(data.enabled, true);
 });
 
-test("setEnabled(false) → 持久化 + pet/quit + SessionStart 覆盖文件（防残留/防带跑）", () => {
+test("setEnabled(false) → 持久化 + 只发一次 pet/quit（不再追加 SessionStart）", () => {
   const file = path.join(TMP, "b.json");
   const { vis, sent, spawned } = makeVis({ file, initial: true });
   vis.setEnabled(false);
-  assert.equal(sent.at(-2).event, "pet/quit", "先发退出指令");
-  assert.equal(
-    sent.at(-1).event,
-    "SessionStart",
-    "随后覆盖状态文件（空闲态事件；agent_message 会把下次启动的桌宠带进 running）",
-  );
+  // 旧的 UDP 状态文件方案会在 quit 后紧跟一个 SessionStart 覆盖文件，
+  // 那会干扰真实退出；可靠 TCP 下关闭只发 pet/quit 本身。
+  assert.deepEqual(sent, [{ event: "pet/quit", detail: "" }]);
+  assert.ok(!sent.some((e) => e.event === "SessionStart"), "不得在关闭后追加 SessionStart hack");
   assert.equal(spawned.length, 0, "关闭不应 spawn");
   const data = JSON.parse(fs.readFileSync(file, "utf8"));
   assert.equal(data.enabled, false);
@@ -105,4 +109,30 @@ test("损坏文件 → 默认开启", () => {
   fs.writeFileSync(file, "{not json", "utf8");
   const { vis } = makeVis({ file });
   assert.equal(vis.load(), true);
+});
+
+test("未连接关闭：pet/quit 未送达时兜底终止本插件拉起的桌宠进程", () => {
+  let terminated = 0;
+  const { vis, spawned } = makeVis({
+    file: path.join(TMP, "offline-close.json"),
+    initial: true,
+    terminate: () => { terminated += 1; },
+    delivered: false,
+  });
+  vis.setEnabled(false);
+  assert.equal(terminated, 1, "离线时 quit 不会排队，必须终止已拉起的进程");
+  assert.equal(spawned.length, 0);
+});
+
+test("已连接关闭：pet/quit 已送达则等待桌宠自行退出，不重复 kill", () => {
+  let terminated = 0;
+  const { vis, sent } = makeVis({
+    file: path.join(TMP, "online-close.json"),
+    initial: true,
+    terminate: () => { terminated += 1; },
+    delivered: true,
+  });
+  vis.setEnabled(false);
+  assert.equal(sent.at(-1).event, "pet/quit");
+  assert.equal(terminated, 0);
 });

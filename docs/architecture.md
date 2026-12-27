@@ -1,146 +1,160 @@
-# 架构说明
+# 架构说明（v0.3.0 / DSH 0.4）
 
-本文档描述 dsh-pet 的组成、数据流与状态机设计。整体思路：**插件是大脑，
-桌宠是脸**——DSH 插件在进程内订阅真实事件（单一事实源），桌宠应用只负责
-播放动画与展示气泡。
+> 一句话：**插件是大脑，桌宠是脸；两者只通过一条本机 TCP 长连接对话。**
+> 原先的 UDP + 状态文件 + 命令文件 + 多路定时轮询已全部移除。
 
 ## 数据流
 
 ```text
-┌─────────────────────────── DSH 进程 ───────────────────────────┐
-│  Cordis 事件总线                                                 │
-│   agent/status · session/event · agent/error · goal/changed      │
-│        │                                                          │
-│        ▼                                                          │
-│  dsh-pet-bridge (plugin/)                                         │
-│   index.js   订阅事件 → 归一化                                     │
-│   state.js   状态机（去抖/完成判定）                               │
-│   channel.js UDP 报文 + 原子写 ~/.dsh/dsh-pet-state.json           │
-│        │                                                          │
-│        │ 自动拉起（autoLaunch）                                    │
-│        ▼                                                          │
-└───────────┬───────────────────────────────────────────────────────┘
-            │ {event, detail}（UDP + 状态文件双通道）
-            ▼
-┌─────────────────────────── 桌宠进程 ────────────────────────────┐
-│  state_listener.py  300ms 轮询 UDP/文件 → 词汇表 → Qt 信号        │
-│  pet_app.py         state_changed/action_changed → 动画/气泡      │
-└──────────────────────────────────────────────────────────────────┘
+┌──────────────────────── DSH 0.4 进程 ────────────────────────┐
+│  Cordis / DSH 事件                                            │
+│   agent/status · agent/created · agent/disposed · agent/error│
+│   agent/assistant-stream（实时 token，仅内存处理）             │
+│   session/event：session/title · goal/change · tool/*        │
+│                    approval/* · user/message · turn/end ...   │
+│                         │                                     │
+│                         ▼                                     │
+│  plugin/state.js  PetBridgeState（纯逻辑，无 I/O）             │
+│   运行门闩 + 展示态 + 完成去抖 + 环形诊断缓冲                  │
+│                         │                                     │
+│                         ▼                                     │
+│  plugin/channel.js  PetChannel（node:net 客户端）             │
+│   非阻塞写 / 有界队列 / 自动重连 / 换行分帧 JSON               │
+│                         │ 127.0.0.1:port                     │
+│                         │ ◄── {"command":"interrupt"}       │
+└─────────────────────────┼─────────────────────────────────────┘
+                          │ 单条 TCP 连接（有序、可靠）
+                          ▼
+┌─────────────────────── 桌宠进程（Python / PySide6）──────────┐
+│  pet/state_listener.py  selector 线程只处理真实 socket 字节    │
+│    行为信号：mode:* / trigger:*（与动画槽位解耦）               │
+│                         │                                     │
+│                         ▼                                     │
+│  pet/animation_model.py 配置校验 + 触发映射 + ClipPlayback    │
+│                         │                                     │
+│                         ▼                                     │
+│  pet/pet_app.py  PetWidget 绘制 / 气泡 / 拖拽 / 贴边          │
+│  pet/pet_settings.py  右键设置页（外观 / 动作 / 通用）         │
+└───────────────────────────────────────────────────────────────┘
 ```
 
-## 插件状态机（plugin/state.js）
+浏览器侧还有一个独立的同源 HTTP 开关：`plugin/client.js` 在
+`sidebar.footer.action` 插槽渲染按钮，调用宿主路由
+`GET /pet-bridge/state` 与 `POST /pet-bridge/toggle|show|hide`。
+`PetVisibility` 决定“应该让桌宠进程活着还是退出”，与动画事件流无关。
 
-分层状态机：**运行门闩（gate）与展示态（mode）分离**。
+## 协议 v2
 
-### 分层设计
+- 桌宠进程是服务端，只监听 `127.0.0.1:<port>`（默认 47890）；插件是唯一客户端。
+- 两个方向都是 **UTF-8 JSON + `\n`**，单帧上限 64 KiB，带
+  `{"v":2,"src":"dsh-pet-bridge"}`。
+- 插件 → 桌宠：`event`、`detail`，`action` 可带 `status` 与 `kind`。
+- 桌宠 → 插件：`command: "interrupt"`，插件收到后找 running 的 agent 调
+  `cancel({kind:"user"}, {keepInbox:true})`。
+- 断线不阻塞 DSH，**离线期间的事件不入队、不回放**（尤其旧 `pet/quit`
+  不会杀死下一次手动启动的桌宠）；每次连接成功都丢弃遗留队列并发送
+  `onConnect` 的当前状态快照。只有已连接但写入回压时才有界队列（128 条，
+  丢最旧），等 `drain` 后继续。
 
-```text
-运行门闩 gateRunning（“有没有 agent 在工作”）      展示态 mode（“桌宠该演什么”）
-  只由 agent/status 开合（DSH 内核维护的权威信号）     只由结论事件设置：
-  running ──► 开（含子代理）                         turn/end reason → waiting/failed/idle
-  idle    ──► 关                                      approval 结果 → waiting/idle
-  turn/start / user/message ──► 兜底开                goal 结论 → running/waiting/failed/done
-  （agent/status 缺失时自动降级）                     review（工具产出 diff）
-```
+### 为什么不再双通道
 
-- **内容事件（chunk / step / tool / todo / request）只刷新活动时间 + 出气泡，
-  永不改写 mode**——杜绝“推理流把状态拉回 running”掩盖真实状态的问题；
-- `agent/status idle` 到达即收状态（等待输入），**不再依赖空闲兜底**；
-  空闲兜底（默认 5 分钟，`idleTimeoutMs`）降级为极端防御：触发即显式日志
-  （暴露事件流漏洞），并用快照回溯；
-- 快照：每 5s 原子写 `~/.dsh/dsh-pet-state.debug.json`（mode / gate /
-  runningAgents / 最近 20 条事件历史），复现状态问题时直接查档定位。
+旧版为了“实时 + 可靠”同时使用 UDP 和状态文件：每个事件都要
+`writeFileSync(tmp)` + `renameSync`，桌宠端每 300ms 轮询文件、每 500ms
+轮询命令文件，并把每条收到的日志同步写盘。这条路径在 DSH 主机事件循环里
+造成同步磁盘 I/O，也带来 UART 延迟、重复/乱序与残留 quit 问题。
 
-### 完成判定（核心修复）
+TCP 本身同时提供有序、可靠、反压和双向命令，状态文件与命令文件在协议 v2
+中都没有存在必要。桌宠启动时也不会再读到上一次退出残留的 `pet/quit`。
 
-```text
-完成信号（二选一，均带 8s 去抖窗口）：
-  A. goal/change(complete)      —— 目标完成（有 active goal 的会话）
-  B. turn/end(completed) + 无 active goal —— 普通任务回合正常完成
-                              │
-       窗口内任何新活动 ──► 取消（用户继续追问、工具调用、子代理运行……）
-       窗口到期且（无 agent 运行 或 30s 无任何活动）──► done → waving 单次 → waiting
-```
+## DSH 0.4 接口迁移清单
 
-- **无 goal 的普通会话**：每次回合正常完成（completed）后 8s 静默 → 完成展示
-  （原版语义：完成气泡第二行 AI 总结 + 对勾圆圈）；
-- **有 active goal 的会话**：回合完成不庆祝，只认 `goal/change(complete)`
-  （goal 是多轮任务，每轮庆祝会变成"任务中途庆祝"）；goal 完成后的收尾
-  turn/end 不会重置已挂起的完成计时；
-- **轮次异常结束（blocked/max-tokens/interrupted/error）绝不触发完成**，
-  只发 `AgentStop` 或 `failed`；
-- 子代理会话（`header.origin === 'subagent'` 或带 `delegationDepth`）的
-  turn/goal 事件被过滤，避免子任务完成误触发父任务完成；
-- `agent/status` 监听所有 agent（含子代理）：任一 running 即保持门闩打开；
-- “30s 无活动”兜底覆盖 agent/status idle 事件丢失（状态卡 running）的极端场景。
+| 旧实现（0.1.0-rc.6 时代） | 当前 0.4.0-rc.1 的实现 |
+| --- | --- |
+| `agents.roots()` 每秒轮询 | 该 API 已移除；启动时 `agents.list()` 一次 + `agent/created` / `agent/disposed` 事件维护根 id 集合 |
+| `sessionTitle.get()` 每秒轮询 | `session/title` 会话事件实时驱动；启动时只读一次 running 根的标题 |
+| `assistant/chunk` 持久事件提示思考 | `agent/assistant-stream` 的 `text-delta` / `reasoning-delta`，每段流只出一次动作且不逐 token 写历史/日志 |
+| `goal/change.blockedReason` 假定为字符串 | 优先取对象 `.message`，同时兼容旧字符串 |
+| 每秒轮询 `agents.list()`、每 500ms 读命令文件、每 5s 写 debug JSON、30s 心跳 | 全部移除；插件的 `send()` 是 O(1) 内存操作，只保留一个 60s 的极端空闲兜底 ticker |
+| 浏览器端直接 `require("@deepseek-ai/dsh-client-ui-primitives")` | 禁止；只 `require("react")`，自建无障碍按钮，颜色只用 `--dsw-alias-*` |
+| `engines.node` / peer 依赖旧版本 | `engines.dsh: ^0.4.0-rc.1`；无旧 peer 依赖；bundle patch + locale/icon 元数据 |
+| `sidebar.footer.action` 注册 | 保持该插槽，新增忙碌态、失败反馈、折叠栏圆形按钮 |
 
-### 事件映射表
+标题跟随规则保持不变：有 running 顶层会话时只跟随 running 顶层；否则跟随
+最近有实际活动的顶层会话。`session/title` 本身不算活动，因此后台根会话的
+标题事件不会把当前标题覆盖掉。
 
-| DSH 输入 | 输出事件 | 桌宠状态 |
-| --- | --- | --- |
-| `user/message`（source.kind=user） | `UserPromptSubmit` | running |
-| `tool/call` | `PreToolUse` | running |
-| `tool/result`（无 diff） | `PostToolUse` | running |
-| `tool/result`（meta.diffs 非空） | `patch_apply` | review |
-| `approval/asked` | `PermissionRequest` | jumping 单次 → waiting |
-| `approval/decided` allowed-once | `agent_message` | running |
-| `approval/decided` rejected | `deny` | idle |
-| `approval/decided` cancelled | `idle` | idle |
-| `turn/end` completed/blocked/max-tokens | `AgentStop` | waiting |
-| `turn/end` error / `agent/error` | `failed` | failed 单次 → idle |
-| `turn/end` aborted | `idle` | idle |
-| `goal/change` complete | （去抖后）`done` | waving 单次 → waiting |
-| `goal/change` block | `failed` | failed 单次 → idle |
-| `goal/change` create/edit/resume | `agent_message` | running |
-| `todo/write`（in_progress） | `action` | 气泡进度行 |
-| `agent/status` idle（无 turn/end） | `AgentStop` | waiting（立即反映，不等兜底） |
-| 门闩开且 5 分钟无活动（tick，极端防御，`idleTimeoutMs` 可配） | `idle` | idle |
+## 状态机（plugin/state.js）
 
-## 桌宠词汇表（pet/state_listener.py）
+分层状态机：
 
-与 Codex 版相比的修复：
+- **运行门闩 `gateRunning`**：由 `agent/status`（以及启动时的
+  `onAgentsSnapshot` 初始化）开合；`turn/start` 仍作为事件丢失时的兜底开闸。
+- **展示态 `mode`**：`idle | running | review | waiting`，由 `turn/end`、
+  `approval/*`、`goal/change`、`agent/status idle` 等结论事件设置。
+- **内容事件**只刷新活动时间与气泡，不改写展示态。
+- **完成判定**：普通回合 `completed` 或 goal `complete` 均进入静默窗口
+  （默认 8s），窗口内任何真实活动会取消；到期且 agent 已空闲或 30s 无实际
+  活动才发 `done`。有 active goal 时普通回合完成不庆祝。
+- **子代理**：`header.origin` 非空或带 `delegationDepth` 的会话只贡献活动
+  时间与门闩，不触发父任务的完成/标题。`agent/disposed` 会从运行集合中清理。
+- **诊断历史**：固定容量 40 的环形缓冲，`push` 为 O(1)；`snapshot()` 只
+  返回最近 20 条，不再有任何写盘。
 
-1. **`agentstop` 进入等待态**——原版词汇表缺失该事件，任何 `AgentStop`
-   都落到 unknown 分支把桌宠打回 idle；
-2. **未知事件直接忽略**（仅 stderr 记录）——原版会把未知事件重置为 idle；
-3. **`patch_apply` 真正触发 review**——原版 hooks 通道没接 patch 事件、
-   rollout 通道又把 `patch_apply_end` 错映射为 `agent_message`，review
-   状态实际不可达；
-4. **移除 rollout JSONL 通道**——DSH 会话日志是 zstd 压缩的
-   `session.jsonl.zstd`，外部 tail 不可行；插件在进程内订阅事件，无需
-   文件轮询兜底；
-5. **完成态可被任何新业务事件取消**——插件是唯一事件源，目标自动续跑时
-   不会卡在完成展示。
+## 动画与用户动作模型
 
-## 为什么不用轮询会话日志
+业务协议只传语义，不传“第几行动画”。`pet/animation_model.py` 定义：
 
-- DSH 会话日志按 `~/.dsh/sessions/<workspace>/<session-id>/session.jsonl.zstd`
-  存储，zstd 压缩且分片，外部读取需解压 + 维护游标 + 处理多会话切换；
-- 插件订阅 `session/event`（每个实时追加的日志事件都会广播）即可获得
-  完整事件流，无轮询、无竞争、无 last-wins 问题（原版三通道竞争的根因）。
+- 9 个精灵槽位（Codex 宠物契约的 9 行）：`idle`、`running-right`、
+  `running-left`、`waving`、`jumping`、`failed`、`waiting`、`running`、`review`。
+- 9 个固定触发枚举：`idle`、`running`、`waiting`、`review`、`drag_left`、
+  `drag_right`、`permission`、`complete`、`error`。**不执行用户输入的代码/表达式。**
+- 每个动作可保存：名称（≤16 字符）、触发条件、帧数（0=全部可用帧，否则
+  1–64，实际运行时再按当前宠物帧数截断）、单帧时长（40–2000ms）、执行时长
+  （0=自动，或 200–60000ms；用于一次性动作/点击/悬停/预览）。
+- 触发条件与动作是一一对应的：界面中若选到已被占用的触发条件，会与原动作
+  **交换**触发条件，不丢失动作。手改坏 JSON 时 `normalize_actions` 也会做
+  确定性去重与回退。
+- 气泡/中断圆圈/拖拽看业务 `mode`；动画看解析后的动作槽位，二者解耦，所以
+  用户把“running”改成播放“review”行不会影响中断按钮或气泡语义。
+- 一次性触发播完（或到达执行时长）后回到当前持久模式；新的业务模式事件会
+  立即打断一次性动画。拖拽期间业务变化延后到松手时应用。
 
-## 自动启动
+## 资源加载与渲染
 
-插件 `apply()` 时若配置了 `petPath`（或环境变量 `DSH_PET_PATH`）且
-`autoLaunch: true`，用 `child_process.spawn` 拉起桌宠；`dispose` 时终止
-自己拉起的进程。取代原版 `pet_watcher.exe`（tasklist 轮询 Codex 进程）。
+- `scan_pets()` 只读 `pet.json` 与图片头，不加载任何像素；扫描 2 个宠物只
+  需要约 0.5 MB 额外内存（旧版 21 MB）。
+- 当前宠物用 Qt 的图片插件直接解码为一个 RGBA `QImage`；帧索引只记录
+  可见帧的 `(row, col)`，不再保留 PIL 帧列表 + 等量 QPixmap。绘制时从这张
+  QImage 直接按源矩形画到窗口。
+- 动画定时器是单次 `QTimer`，按当前动作的单帧时长与截止时间安排；窗口隐藏
+  时停止，显示时恢复。没有固定 10fps 的空转刷新。
+- 右键设置页里的动作预览是对话框内的小画布，不会打扰桌宠的实时状态。
+- 提示音按需懒加载 QtMultimedia，默认静音（保持旧版无声体验）。
 
-## Web GUI 开关按钮
+## 配置与防呆
 
-DSH 的 Web 界面支持客户端插件（`package.json` 声明 `dsh.client` +
-`exports["./client"]`，由 dsh-client-modules 自动发现并 serve）。
+`pet/pet_config.json` 升到 v2，全部读写走 `pet_config.normalize_config`：
 
-- `plugin/client.js`：浏览器端 bundle，在侧边栏底部
-  （`sidebar.footer.action` 插槽）注册桌宠电源开关按钮；图标/文案随
-  开关状态切换（绿色=开启、灰色=关闭，内联 SVG 电源符号）；
-- 按钮经同源 HTTP 调用宿主路由（`plugin/index.js` 注册于
-  `ctx.webServer`）：`GET /pet-bridge/state`、`POST /pet-bridge/toggle`
-  （另有 `/show`、`/hide`）；
-- `plugin/visibility.js`：开关状态机——**开启 = 桌宠进程运行
-  （spawn），关闭 = 桌宠进程退出（`pet/quit` 事件，桌宠自行退出）**；
-  持久化到 `~/.dsh/dsh-pet-visibility.json`（字段 `enabled`，兼容旧
-  `visible`），DSH 重启后恢复上次意图（关闭状态不随 DSH 自动启动）；
-- 桌宠进程退出（手动退出/崩溃）会自动同步按钮为关闭（`onPetExited`）；
-  插件自身卸载时 kill 桌宠不改变开关状态（下次启动仍按上次意图恢复）；
-- 桌宠端：`state_listener.py` 识别 `pet/quit` → `quit_requested` 信号 →
-  `app.quit()`；`pet/visibility` 信号保留用于窗口显隐（托盘菜单项）。
+- 所有数值有硬范围（scale 0.5–2.5、opacity 0.3–1.0、port 1024–65535 等）；
+- 未知枚举（点击动作、悬停动作、触发条件）回退到默认值；
+- 动作名称去控制字符并截断；帧数/时长/帧间隔超界会被夹到安全范围；
+- 旧版只有 `fps` 的配置会自动换算为单帧时长，且不会覆盖已有的 v2 动作；
+- 文件缺失/损坏/非对象 → 回到完整默认值；写入使用同目录临时文件
+  `os.replace` 原子替换；
+- 设置页“恢复默认外观与行为”保留当前宠物与窗口位置，其余外观/行为/动作全部回到
+  旧版默认值；动作编辑是草稿，只有点“保存动作设置”才写入；关闭/退出时若有未保存
+  草稿会先询问“保存 / 放弃 / 取消”；每个动作还可单独恢复默认。
+- 动作列表常驻显示“动作名 · 当前触发条件”；触发交换会写明哪些动作被互换，
+  并提供只撤销触发交换的按钮。所有页签共用一条全局状态栏显示保存/写入失败
+  与跨页操作结果；写入失败为红色警示，不会伪装成已保存。
+
+## 自动启动与开关
+
+- `PetVisibility` 默认开启；关闭发送 `pet/quit`（不再额外发会干扰退出的
+  SessionStart），持久化 `enabled`。若桌宠尚未连接导致 `pet/quit` 无法送达，
+  则通过 `terminate` 回调兜底终止由插件拉起的子进程；开启时调用 `launchPet()`，
+  它按配置的 `petPath` 启动可执行文件。
+- 桌宠的子进程退出/启动失败时会同步把开关置为关闭；插件卸载导致的主动结束
+  不改开关意图。
+- 桌宠连接恢复不再依赖延时猜测：PetChannel 每次连接成功（初次/重连）都会
+  调用 `onConnect`，由 `bridge.syncEvents()` 发当前状态快照与标题。

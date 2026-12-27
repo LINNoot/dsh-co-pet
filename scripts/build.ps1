@@ -62,7 +62,13 @@ try {
             $dataArgs += "$dir;$dir"
         }
     }
-    $code = Invoke-Native { & $Python -m PyInstaller --noconfirm --clean --onefile --windowed --name "DshPet" @dataArgs pet_app.py }
+    $pyArgs = @(
+        "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile", "--windowed",
+        "--name", "DshPet",
+        "--hidden-import", "pet_settings", "--hidden-import", "animation_model",
+        "--hidden-import", "pet_config", "--hidden-import", "pet_log"
+    )
+    $code = Invoke-Native { & $Python @pyArgs @dataArgs pet_app.py }
     if ($code -ne 0) { throw "PyInstaller 失败（退出码 $code）" }
 } finally {
     Pop-Location
@@ -70,7 +76,15 @@ try {
 
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 Copy-Item (Join-Path $PetDir "dist\DshPet.exe") $DistDir -Force
+foreach ($dir in @("pets", "assets", "fonts")) {
+    $src = Join-Path $PetDir $dir
+    if (Test-Path $src) {
+        $dst = Join-Path $DistDir $dir
+        if (Test-Path $dst) { Remove-Item $dst -Recurse -Force }
+        Copy-Item $src $dst -Recurse -Force
+    }
+}
 
 Write-Host ""
 Write-Host "打包完成：$DistDir\DshPet.exe" -ForegroundColor Green
-Write-Host "绿色使用：把 DshPet.exe 与 pets/、assets/、fonts/ 放同一目录即可运行。" -ForegroundColor Green
+Write-Host "便携目录已包含 pets/ 与 assets/：整个 dist/ 目录可直接运行或替换部署目录。" -ForegroundColor Green

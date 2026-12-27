@@ -4,6 +4,10 @@
 // 桌宠应用收到后自行退出）。持久化到 ~/.dsh/dsh-pet-visibility.json
 // （字段 enabled；兼容读取旧字段 visible），DSH 重启后恢复上次意图。
 //
+// 输出走 PetChannel 的可靠 TCP 长连接：关闭时只发 pet/quit，不再像旧版
+// UDP 那样紧跟一个 SessionStart 去覆盖状态文件来“防止残留”——那条 hack
+// 会让一次真实的关闭瞬间被覆盖成空闲启动，可靠 TCP 下已无必要。
+//
 // 供 Web GUI 开关按钮（plugin/client.js → /pet-bridge/*）调用。
 import fs from "node:fs";
 import os from "node:os";
@@ -15,12 +19,14 @@ export class PetVisibility {
    * @param {string} [opts.file] 状态文件路径（默认 ~/.dsh/dsh-pet-visibility.json）
    * @param {object} opts.channel PetChannel（send(event, detail)）
    * @param {() => object | null} [opts.spawn] 启动桌宠进程，返回子进程句柄或 null
+   * @param {() => void} [opts.terminate] 未连接时关闭开关：兜底终止本插件拉起的进程
    * @param {(msg: string) => void} [opts.onLog]
    */
-  constructor({ file, channel, spawn = () => null, onLog = () => {} }) {
+  constructor({ file, channel, spawn = () => null, terminate = () => {}, onLog = () => {} }) {
     this.file = file ?? path.join(os.homedir(), ".dsh", "dsh-pet-visibility.json");
     this.channel = channel;
     this.spawn = spawn;
+    this.terminate = terminate;
     this.onLog = onLog;
     this.enabled = true; // 默认开启
   }
@@ -67,15 +73,20 @@ export class PetVisibility {
       this.spawn();
       this.onLog("桌宠 → 开启");
     } else {
-      // 桌宠自行退出（pet/quit）；插件 spawn 的实例由 index.js 的
-      // exit 监听兜底 kill（若未及时退出）。
-      this.channel.send("pet/quit", "");
-      // 关键：紧接着用无害事件覆盖状态文件——否则下次启动桌宠时，
-      // 第一次文件轮询会读到残留的 pet/quit 而立即退出（"闪一下就
-      // 没了"）。注意覆盖事件必须是词汇表里的空闲态事件（SessionStart
-      // → idle）；agent_message 在桌宠词汇表里是 running，会让下次
-      // 启动的桌宠"莫名其妙进入 running"。
-      this.channel.send("SessionStart", "DSH 已启动");
+      // 桌宠自行退出（pet/quit）；可靠 TCP 会按序送达，不需要额外
+      // “覆盖”事件（旧 hack 会干扰真实退出，已删除）。插件 spawn 的
+      // 实例由 index.js 的 exit 监听兜底。
+      // 已连接：pet/quit 会按序送达；未连接时 PetChannel 不会把 quit 离线
+      // 排队（否则下次手动开桌宠会被旧 quit 立刻杀掉），此时直接终止由本
+      // 插件拉起的进程作为兜底。
+      const delivered = this.channel.send("pet/quit", "");
+      if (!delivered) {
+        try {
+          this.terminate?.();
+        } catch (err) {
+          this.onLog(`终止桌宠进程失败: ${err?.message ?? err}`);
+        }
+      }
       this.onLog("桌宠 → 关闭");
     }
     return this.enabled;

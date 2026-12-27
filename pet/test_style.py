@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""菜单勾选图标（check.png）样式测试：QSS 引用必须可加载。
+"""样式回归：勾选图标路径、占位符与设置页样式段落。
 
 用法：
     .venv\\Scripts\\python.exe pet\\test_style.py
@@ -7,7 +7,6 @@
 import os
 import re
 import sys
-import tempfile
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -41,11 +40,13 @@ def main():
         check("check.png 可加载（QPixmap 非空）", not pix.isNull(), f"({m.group(1)})")
         check("引用的是真实文件", Path(m.group(1)).is_file())
 
-    # 2. 兜底场景：roots 全为空目录 → 不崩溃、无占位符残留
-    with tempfile.TemporaryDirectory() as tmp:
-        pet_style.apply_codex_style(app, [Path(tmp)])
-        qss2 = app.styleSheet()
-        check("无资源时不崩溃", "__CHECK_IMAGE__" not in qss2)
+    check("设置页样式已注入", "#PetSettingsTitle" in qss and "PetPrimaryButton" in qss)
+    check("设置页使用界面主题色", "#10A37F" in qss and "#E5EAE7" in qss)
+
+    # 2. 兜底场景：找不到任何资源根 → 不崩溃、无占位符残留
+    pet_style.apply_codex_style(app, [HERE / "this-root-does-not-exist"])
+    qss2 = app.styleSheet()
+    check("无资源时不崩溃", "__CHECK_IMAGE__" not in qss2)
 
     print()
     if FAILURES:

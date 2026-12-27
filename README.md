@@ -1,178 +1,269 @@
 # DSH 桌宠（dsh-co-pet）
 
-让桌面宠物实时响应 **DeepSeek Harness** 的工作状态：任务运行时卖力干活、思考时托腮、等待授权时翘首以盼、任务完成时蹦跳庆祝......
+让桌面宠物实时响应 **DeepSeek Harness** 的工作状态：任务运行时卖力干活、思考时托腮、等待授权时翘首以盼、任务完成时蹦跳庆祝……它还带一个真正属于用户的 **右键设置页**：换形象、调大小/透明度、置顶、自动贴边、点击动作、静音、退出，以及逐动作调整名称、触发条件、帧数、单帧时长和执行时长。
 
-部分沿用 codex 桌宠设计思路，调整触发逻辑，重构了部分设定，使之更加符合直觉，为 DSH 重新实现状态检测（事件 + agents 轮询双通道），**Web GUI 侧边栏自带电源开关**（关闭=退出进程，开启=重新拉起）。
+当前版本：**0.3.0**，面向 **DeepSeek Harness 0.4.0-rc.1**（`engines.dsh: ^0.4.0-rc.1`，Node ≥ 20）。
 
-## ✨ 特性
+> 旧版 0.2.0 的“UDP + 状态文件 + 命令文件轮询”已经整体淘汰，改为一条本机回环 TCP 长连接。**插件和桌宠端必须同时升级到 0.3.0**；继续使用旧版 `DshPet.exe` 会连不上新插件。请用新版源码重新运行 `scripts/build.ps1`，或直接用 Python 启动。
 
-- **实时状态感知**：细粒度事件（turn/step/tool/chunk/approval/goal）+ `agent/status` + **`agents` 服务轮询校正**
-- **完成判定二选一**：普通任务回合结束 → 庆祝；有 goal 的会话 → 只认目标完成；均带 8s 静默去抖
-- **气泡**：会话标题 + 状态短语 + AI 总结第二行 + 右侧状态圆圈（hover 光晕，完成时绿勾）
-- **中断圆圈**：任务进行中鼠标划过气泡出现灰方块，点击中断当前任务（DSH 无暂停 API，中断保留输入消息）
-- **Web GUI 电源开关**：侧边栏按钮，关闭=退出进程、开启=重新拉起，状态持久化
-- **完整交互**：拖拽、悬浮、托盘菜单（宠物/大小/置顶/气泡开关）
-- **零网络零 LLM 成本**：状态 → 动画全确定性推导
-- **自定义桌宠**：高度兼容 codex 及其开源社区桌宠，桌宠格式可参考 codex
+## 🖼️ 界面预览
+
+下面是直接由真实 Windows 桌面 Qt 渲染的设置页（非网页模拟）：
+
+![外观设置：点选形象、尺寸、透明度、置顶、贴边、点击/悬停动作](docs/images/settings-appearance.png)
+
+![动作编辑与单动作预览：触发条件自动交换、未保存标记、保存前可先预览](docs/images/settings-actions-preview.png)
+
+## ✨ 这个版本改了什么
+
+### 1. 适配当前 DSH
+
+- `engines.dsh` 明确声明 `^0.4.0-rc.1`，使用当前 bundle patch / client 模块 / locale / icon 规范。
+- 适配 0.4 的真实接口变化：`agents.roots()` 已移除 → 用 `agents.list()` 一次性快照 +
+  `agent/created` / `agent/disposed` 维护根会话；标题改为 `session/title` 事件驱动；
+  实时推理改监听 `agent/assistant-stream`；`goal/change` 的 `blockedReason` 兼容对象 `.message`。
+- Web 侧客户端不再直接引用被禁止的 Harness UI 原语包，只 `require("react")`，自建无障碍电源按钮；使用 `--dsw-alias-*` 主题变量，亮/暗主题自动适配；带忙碌、失败反馈与折叠栏圆形布局。
+- 侧边栏开关仍保留：开启 = 拉起桌宠进程，关闭 = 退出桌宠进程；若桌宠手动退出/启动失败会自动同步为关闭。
+
+### 2. 更流畅、更省资源
+
+| 关键路径 | 旧版 | 新版 | 实测 |
+| --- | ---: | ---: | ---: |
+| 状态事件 → 桌宠状态回调 p50 延迟 | 151.06 ms | 0.824 ms | **约 183× 更快** |
+| 桥接 `send()` 吞吐 | 1,611 次/秒 | 65,083 次/秒 | **约 40×** |
+| 插件空闲定时器回调 | 3.2333 次/秒 | 0.0167 次/秒 | **约 194× 更少** |
+| 启动后进程工作集（含 Qt 基线） | 76.80 MB | 62.10 MB | **−19.1%** |
+| 启动峰值工作集 | 102.27 MB | 75.66 MB | **−26.0%** |
+| 扫描宠物目录新增内存 | 21.00 MB | 0.49 MB | **−97.7%** |
+| “扫描→加载→显示”耗时 | 120.32 ms | 71.26 ms | **约 1.7×** |
+
+**不夸大战绩：** 关键交互延迟与空转唤醒达到了 100× 级；总内存不可能降到 1/100
+（Python + Qt 不加载宠物时就约 45 MB），实际是总工作集降约 19%、峰值降约 26%、
+扫描加载降约 97.7%。原始桥接吞吐约 40×，渲染帧率没有虚报成 100×。完整方法、
+数据与脚本见 [docs/performance.md](docs/performance.md)、[docs/architecture.md](docs/architecture.md)。
+
+架构层面真正的改动：
+
+- **单通道、事件驱动**：一条本机 TCP（默认 `127.0.0.1:47890`）完成双向通信；
+  插件不再每个事件同步写状态文件、不再每 1 秒/500 毫秒/5 秒/30 秒轮询或写诊断快照；
+  桌宠不再每 300 毫秒轮询 UDP/状态文件、不再每 500 毫秒查命令文件、不再同步写事件日志。
+- **内存有界**：插件仅在连接回压时最多排 128 条（离线旧事件不会被缓存在下次连接回放），诊断历史为 O(1) 环形缓冲；桌宠端只加载当前宠物一张 QImage，
+  扫描阶段只读图片头；隐藏窗口时动画定时器停止。
+- **气泡与中断等业务语义与动画行解耦**：重映射动作不会弄坏中断按钮或气泡文案；
+  完成事件现在会真正播放用户配置的完成动作（旧版完成动画实际漏播）。
+- **可观测性不丢**：桌宠设 `DSH_PET_DEBUG=1` 或 `--debug` 才写详细事件日志；插件走 DSH 自身 logger。
+
+### 3. 右键设置页（新功能）
+
+右键桌宠本体（或托盘菜单的“打开设置…”）打开一个原生 Qt 设置页，分三页：
+
+- **外观**：宠物缩略图卡片，**点一下即换形象**；“刷新列表”；大小尺寸滑块；不透明度滑块；
+  窗口置顶；自动贴边（松手吸附到最近左右屏幕边缘）；显示气泡框；显示状态文字；
+  点击桌宠时的动作（不响应 / 挥手 / 跳跃 / 工作 / 随机 / 打开设置）；鼠标悬停时的动作。
+  另有“导入宠物包…”（选择文件夹后校验并复制到 `pets/`，同名文件夹不会被覆盖）和“打开 pets 文件夹”，不需要用户自己找部署路径。
+- **动作**：9 个动作全部可编辑——
+  - **动作名称**：最多 16 字符（支持中文/emoji）；
+  - **触发条件**：固定下拉选项，不允许写表达式/脚本；
+  - **播放帧数**：0=全部可用帧，或显式 1–N（N 超界时按当前宠物实际帧数安全截断）；
+  - **单帧时长**：40–2000 ms；
+  - **执行时长**：0=自动（一次性动作按“帧数 × 单帧时长”，循环动作持续到状态变化），或显式 200–60000 ms，用于一次性动作/点击/悬停/预览；
+  - **预览此动作**：对话框内有独立小画布按当前草稿参数播放，不打断桌宠实时状态，也不需要先保存；
+  - **保存动作设置**：预览满意后一次性保存并立即生效；可还原未保存更改、单独恢复此动作默认；关闭/退出时若有未保存草稿会先询问“保存 / 放弃 / 取消”。
+- **通用**：静音（默认开启，与旧版无声体验一致；取消静音后完成/请求授权时播放本地合成轻提示音）；
+  隐藏/显示桌宠；**恢复默认设置**（恢复旧版默认外观、行为、动作参数，保留当前宠物和窗口位置）；
+  退出桌宠。
+
+旧版右键菜单里的宠物、大小、置顶、状态文字、气泡、隐藏、退出功能都在设置页中保留并强化。
+
+#### 防呆设计
+
+- 触发条件只能从 9 个固定枚举中选择；选到其他动作已占用的触发条件时**自动交换**，始终一一对应，不会产生歧义或丢失触发。
+- 每条动作列表常驻显示“动作名 · 当前触发条件”；交换后立刻在全局状态栏说明“谁改成了什么”，并提供 **撤销交换**（只撤销触发交换，不影响其他已改参数）。
+- 动作名过滤控制字符并截断；所有数值都经过硬范围校验；手改坏 JSON 时能确定性修复。
+- 帧数按当前宠物可用帧截断（换宠物不会越界崩溃）；未知点击/悬停动作回退安全默认值。
+- `pet_config.json` 原子写入；缺失、损坏或不是对象时回退完整默认值；旧版 `fps` 会迁移成帧时长且不覆盖已定制的 v2 动作。
+- 页面上的动作编辑是草稿 + 本页预览；只有点“保存动作设置”才写盘。点关闭/窗口 X/Esc/退出时如有未保存草稿，会询问“保存 / 放弃 / 取消”，不会静默丢失。
+- 保存结果（成功或写入失败）显示在所有页签都能看到的状态栏；写入失败会用红色提示“仅本次运行生效”，不会伪装成已保存成功。DSH 连接状态也会在打开设置页时正确显示，不依赖打开后才发生的重连事件。
+- 恢复默认只保留宠物与窗口位置，其余全回默认；按钮明确写作“恢复默认外观与行为”，并在确认框说明范围。
+
+### 4. 原有功能都保留
+
+- 实时状态感知：`agent/status`、`agent/created`、`agent/disposed`、`agent/error`、`session/event`、实时 token 流；
+- 完成判定：普通 `turn/end completed` 或无 active goal 的回合 → 8 秒静默去抖后庆祝；有 goal 时只认 `goal complete`；异常结束不庆祝；
+- 气泡：会话标题 + 状态短语 + AI 总结第二行 + 状态圆圈（完成绿勾、失败红叹号、hover 中断灰方块）；
+- 任务进行中 hover 气泡可点击中断当前任务（`cancel({kind:"user"}, {keepInbox:true})`，保留输入）；
+- 拖拽、左右/向上拖动动作、松手回位、系统托盘、单实例锁、位置记忆、窗口置顶、显示气泡/状态文字、默认宠物包；
+- Codex 宠物包兼容：`pet.json` + `spritesheet.webp|png|gif`，8 列 × 9/11 行，空帧过滤与缺行动画回退；
+- 零网络、零 LLM 成本：插件只连本机回环地址，不请求任何远程服务。
 
 ## 📦 安装
 
-> **桌宠装在哪里？** 安装脚本把桌宠**部署到 `%LOCALAPPDATA%\dsh-pet`**（Windows 应用数据目录），
-> clone 的仓库目录只是源码。
-> 想改部署位置用 `-InstallPetTo` 参数指定。卸载时用 `scripts/uninstall.ps1 -RemovePetDir`。
+> 桌宠运行文件在 `pet/`，DSH 桥接插件在 `plugin/`。`scripts/install.ps1` 会把桌宠部署到
+> `%LOCALAPPDATA%\dsh-pet`、把 `plugin/` 注册进 profile、写入 `petPath` 覆盖并创建桌面快捷方式。
+> 默认 profile 是 `web`；**Desktop 版请加 `-Profile desktop`**（实际 profile 以 DSH 为准）。
 
 ### 前置要求
 
 | 依赖 | 说明 |
-|---|---|
-| DeepSeek Harness（`dsh web`） | 已在运行即可；插件面向 v0.1.0-rc.6 系列 |
-| Windows 10/11 | 桌宠窗口与脚本均为 Windows 优先 |
-| Python 3.11+（可选） | 仅自动构建 `DshPet.exe` 需要；也可使用 GitHub Release 的预构建 exe（`install.ps1 -PetExe <路径>`） |
-| 宠物包素材 | 自带 `yuexinmiao`（月薪喵）`deepseek`（鲸鱼娘）（均出自开源社区），可自定义（见下文"宠物包"）；其余素材需自备 |
+| --- | --- |
+| DeepSeek Harness 0.4.0-rc.1 系列 | 已在运行或至少启动过一次，对应 profile 已生成 |
+| Windows 10/11 | 桌宠窗口与脚本 Windows 优先 |
+| Python 3.11+（推荐；可不需要 exe） | 运行桌宠或重新构建 `DshPet.exe`；依赖 `PySide6>=6.8`、`Pillow>=10.0` |
+| 宠物包素材 | 自带 `yuexinmiao`（月薪喵）与 `dpsk-girl`（鲸鱼娘），来自 codex-pet.org 开源社区 |
 
-### 方式一：一键安装脚本（Windows，无需 Python）
+### 方式一：一键安装（Windows）
 
 ```powershell
-# ① 从 Releases 页面下载 DshPet.exe 附件（存到任意位置，如 D:\Downloads\）
-# ② clone 仓库并一键安装（-PetExe 直接指定下载好的 exe，跳过构建）：
 git clone https://github.com/LINNoot/dsh-co-pet.git
 cd dsh-co-pet
-powershell -ExecutionPolicy Bypass -File scripts/install.ps1
+
+# 普通 dsh web：默认 -Profile web
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1
+
+# DSH Desktop：明确指定 desktop profile
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Profile desktop
 ```
 
-脚本自动完成：① 部署到 `%LOCALAPPDATA%\dsh-pet`（含宠物目录链接）；② 注册 `dsh-pet-bridge` 到 web profile（`dsh` 命令不可用时自动改写 profile 文件）；③ 写入 petPath 覆盖；④ 创建桌面快捷方式。
+已有 `dist\DshPet.exe` 或部署目录已有旧 `DshPet.exe` 不会自动变成新协议版本：**请先运行
+`scripts\build.ps1` 重新构建**，或在安装时加 `-NoAutoLaunch` 并让插件用
+`petPath` 指向 Python 启动方式。最稳妥的做法是直接让 `install.ps1` 在无自定义
+`-PetExe` 的情况下使用自动构建/`pythonw` 回退。
 
-**前置条件：本机已安装 DeepSeek Harness 并至少运行过一次 `dsh web`**（脚本需要 `~/.dsh/profiles/web` 存在才能注册插件）。有 Python 3.11+ 时可以不带 `-PetExe` 跑，脚本会自动构建 exe（较慢，首次要装 PyInstaller）。
+脚本完成后按提示重启 DSH（或重新加载 profile）。首次使用若 DSH 的开关处于关闭状态，
+在侧边栏底部点击电源按钮即可拉起。也可以在 DSH「插件」页确认 **桌宠桥接 / Desktop pet bridge** 已启用。
 
-**重启 DSH（`dsh web`）后生效**，桌宠随 DSH 自动启动。
+### 方式二：在 DSH 里直接添加本地插件
 
-### 方式二：手动安装插件
+1. 在 DSH 的 Plugins / 插件页选择添加本地插件，指向本仓库的 `plugin` 文件夹（当前 DSH 会走
+   `install_bundle` 的本地链接安装流程）。
+2. 安装桌宠运行端：直接 `python -m pip install -r pet\requirements.txt`，然后在仓库根目录
+   `python pet\pet_app.py`。或者运行 `scripts\install.ps1 -Profile <你的 profile> -NoAutoLaunch`
+   只部署运行端，再手动启动 `%LOCALAPPDATA%\dsh-pet\pet_app.py`。
+3. 需要“随 DSH 自动启动桌宠”时，在插件的 `pet-bridge` 行配置里设置：
+   - Python 源码启动：`petPath` 指向 `pythonw.exe`，`petArgs` 为 `["<绝对路径>/pet_app.py"]`；
+   - 打包 exe 启动：`petPath` 指向 `DshPet.exe`，`petArgs` 留空。
+   自动启动也受侧边栏开关状态控制（上次是关闭则不会自动拉起）。
+
+### 开发模式
 
 ```powershell
-dsh plugin --profile web add <本仓库路径>/plugin
+python -m pip install -r pet/requirements.txt
+python pet/pet_app.py                 # 或 pythonw pet/pet_app.py
+python pet/pet_app.py --debug         # 打开事件日志
+python pet/pet_app.py --port 47890 --pet dpsk-girl --scale 1.25 --opacity 0.9
 ```
 
-然后在 `~/.dsh/profiles/web/cordis.patch.yml` 配置：
+桌宠会监听本机 TCP `127.0.0.1:47890`；启动已安装的 DSH 插件后会自动连上。
 
-```yaml
-- id: pet-bridge
-  config:
-    petPath: 'C:/Users/<你>/AppData/Local/dsh-pet/DshPet.exe'  # 桌宠可执行文件
-    autoLaunch: true        # 随 DSH 启动桌宠
-    port: 47890             # UDP 端口（与 pet_config.json 一致）
-    completionQuietMs: 8000 # 完成静默去抖窗口
-    idleTimeoutMs: 300000   # 空闲兜底（5 分钟无活动）
-```
-
-若用 `pythonw` 直启（未打包），`petArgs: ['<路径>/pet_app.py']`。
-
-### 开发模式运行桌宠（不打包）
+### 重新构建 exe
 
 ```powershell
-py -m pip install -r pet/requirements.txt
-py pet/pet_app.py
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 ```
+
+需要 Python 3.11+ 和 PyInstaller。脚本会把 `DshPet.exe` 以及 `pets/`、`assets/`
+（含设置页提示音）一并放进 `dist/`，整个目录可直接运行或替换部署目录。
+若使用旧版预构建 exe，它仍走 UDP/状态文件协议，与本版不兼容。
 
 ### 卸载
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts/uninstall.ps1 -RemovePlugin -RemovePetDir
+powershell -ExecutionPolicy Bypass -File scripts\uninstall.ps1 -RemovePlugin -RemovePetDir
 ```
 
-## 🎮 状态 → 桌宠行为
+（Desktop 版加 `-Profile desktop`。）
 
-| DSH 信号 | 桌宠行为 |
-| --- | --- |
-| 用户提交消息 / 回合开始 | `running`，气泡显示任务文本 |
-| 推理（step/start、assistant/chunk） | `running`，气泡"正在思考" |
-| 模型完整回复（assistant/message） | 气泡第二行 **AI 总结**（≤20 字） |
-| 工具调用 / 完成 | `running`，气泡"调用 X / X 完成" |
-| 产出代码变更（diff） | `review` 循环等待审阅 |
-| 请求授权 / 拒绝 | `jumping` → `waiting` / `idle` |
-| 轮次异常结束（blocked/max-tokens/error） | `waiting` / `failed`（不庆祝） |
-| **任务完成**（turn/end completed 或 goal complete + 8s 静默） | `waving` 庆祝 + 绿勾圆圈 + "任务完成"气泡（10s） |
-| 长时间无活动（5 分钟） | `idle` |
+## 🎮 状态 → 默认动画
+
+| 触发条件（可重映射） | 默认播放动作槽 | 默认弹跳/循环行为 |
+| --- | --- | --- |
+| 空闲 `idle` | 待机 idle | 循环 |
+| 任务进行中 `running` | 工作中 running | 循环 |
+| 等待输入 `waiting` | 等待 waiting | 循环 |
+| 审阅代码 `review` | 审阅 review | 循环 |
+| 向右/向左拖动 `drag_right` / `drag_left` | running-right / running-left | 拖动期间循环 |
+| 请求授权 `permission` | 跳跃 jumping | 一次性，回等待 |
+| 任务完成 `complete` | 挥手 waving | 一次性，回等待（配合 10 秒完成气泡与 20 秒等待收起） |
+| 发生错误 `error` | 出错 failed | 一次性，回空闲 |
+
+DSH 信号与默认行为：
+
+- 用户提交消息 / 回合开始 → 工作中；推理流首个文本/推理 delta → 气泡“正在思考”，同段流只提示一次；
+- 模型完整回复 → AI 总结进第二行（≤20 字）；工具调用/完成 → 相应动作行与气泡；
+- 工具产出 diff → 审阅态循环；授权请求 → 等待授权气泡 + 暂时跳跃；
+- `turn/end` 正常完成 → 等待；异常（blocked/max-tokens/interrupted/error）不庆祝；
+- 静默窗口到期且 agent 空闲或 30 秒无实际活动 → `done` 完成事件；
+- 全部持久业务状态只在主进程中计算，不依赖外部轮询。
 
 ## 🐱 宠物包
 
-沿用 Codex 桌宠契约。
-**`pet/pets/yuexinmiao/`（月薪喵）已随仓库分发**——来自 [codex-pet.org](https://codex-pet.org/zh/pets/yuexinmiao/) 开源社区
-**`pet/pets/deepseek/`（ds）已随仓库分发**——来自 [codex-pet.org](https://codex-pet.org/zh/pets/dpsk-girl/) 开源社区
-
-仅做演示使用，clone 即可用。
-
-自定义宠物：
-
 ```text
-pets/我的宠物/
-  pet.json          # 可选：id / displayName / description / spriteVersionNumber
-  spritesheet.webp  # 8 列；9 行（v1，192x208/格）或 11 行（v2）
+pet/pets/<宠物>/
+  pet.json                 # 可选：id / displayName / description / spriteVersionNumber
+  spritesheet.webp|png|gif # 8 列；9 行 v1，或 11 行 v2（多 look-0/look-1）
 ```
 
-获取方式：
-- **从 Codex 桌宠导入**：把 `~/.codex/pets/<名称>/` 文件夹复制到 `pet/pets/`；
-- **Petdex 社区**：下载社区宠物包复制进去；
-- **自制**：按契约生成精灵图（8 列 × 9 行）。
+- 把 Codex 桌宠社区包目录复制到 `pet/pets/`，在设置页点“刷新列表”，再点缩略图卡片即可切换；
+  不需要重启，也不需要记宠物 id。
+- 空列/不可见帧会被自动剔除；缺失的动作行回退到 idle 行（或首个可用行）。
+- `pet/pets/yuexinmiao/`（月薪喵）与 `pet/pets/deepseek/`（dpsk-girl）随仓库分发，仅作演示，版权/许可见各自目录说明与仓库 LICENSE；其余素材请自备并确保授权。
 
-宠物包放 `pet/pets/`（桌宠部署目录，junction 指向源码 `pet/pets/`）。
-**注意：`pet/pets/` 下没有宠物时，桌宠窗口将无形象可显示**。
-**注意：部署目录 `%LOCALAPPDATA%\dsh-pet\pets` 是链接（junction），不要直接在里面删文件**——会连带删除源码目录；放宠物请改到源码 `pet/pets/`，或使用 `scripts/uninstall.ps1 -RemovePetDir` 整体卸载（脚本会先安全解除链接）。
+## ⚙️ 配置位置
 
-## 🔌 通信协议
+- 桌宠运行配置：`pet/pet_config.json`（exe 旁或 `%LOCALAPPDATA%\dsh-pet\pet_config.json`）。
+  一般不需要手改——设置页会即时保存；手改损坏时会自动回退默认值。
+- 插件开关意图：`~/.dsh/dsh-pet-visibility.json`（`enabled`，兼容旧 `visible`）。
+- 插件本身配置在 DSH profile 的插件行里（`pet-bridge`：`port`、`petPath`、`petArgs`、`autoLaunch`、
+  `completionQuietMs`、`idleTimeoutMs`）。旧 `stateFile` / `debugStateFile` 已废弃并被忽略。
+- 桌宠调试日志默认关闭；`DSH_PET_DEBUG=1` 或 `--debug` 时写到 `~/.dsh/dsh-pet.log`。
 
-插件 → 桌宠（双通道）：
-1. UDP `127.0.0.1:<port>`：`{"src":"dsh-pet-bridge","event":"<事件>","detail":"<文本>"}`（`src` 标记隔离旧 Codex 报文）
-2. 状态文件 `~/.dsh/dsh-pet-state.json`（原子写，桌宠 300ms 轮询兜底）
-
-另有控制事件：`pet/visibility`（窗口显隐）、`pet/quit`（进程退出）；Web 开关状态持久化于 `~/.dsh/dsh-pet-visibility.json`。
-
-## 🧪 测试
+## 🧪 测试与基准
 
 ```powershell
-# 插件：状态机 48 项 + 开关 8 项 + cordis 注入回归 2 项（需要 Node 20+）
-cd plugin; node test/state.test.mjs; node test/visibility.test.mjs; node test/inject.test.mjs
-# inject 测试会自动探测 DSH 的 cordis（npx 缓存），找不到时跳过；
-# 也可用环境变量显式指定：$env:DSH_CORDIS_LIB = "<cordis 入口 index.js 路径>"
+# Python：38 个 unittest + 旧版气泡/样式脚本断言
+$env:QT_QPA_PLATFORM='offscreen'
+python -m unittest discover -s pet -p "test_*.py" -v
+python pet\test_bubble_model.py
+python pet\test_bubble.py
+python pet\test_style.py
 
-# 桌宠：先安装依赖（一次性），再跑 5 个无 GUI 测试
-py -m pip install -r pet/requirements.txt
-py pet\test_smoke.py
-py pet\test_bubble.py
-py pet\test_bubble_model.py
-py pet\test_refresh.py
-py pet\test_style.py
+# Node：状态机 57 + 可见性 10 + 本地 TCP 通道 7 = 74 项
+node plugin\test\state.test.mjs
+node plugin\test\visibility.test.mjs
+node plugin\test\link.test.mjs
+node plugin\test\inject.test.mjs   # 无可用 cordis 磁盘副本时清晰跳过
+
+# 对比基准（先取旧版 worktree）
+git worktree add ..\dsh-co-pet-baseline b394cdacca07526a36a36373cb11bec603b74651
+python benchmarks\run_python_bench.py --baseline ..\dsh-co-pet-baseline --runs 3 --trials 25
+powershell -ExecutionPolicy Bypass -File benchmarks\run_node_bench.ps1 -Baseline ..\dsh-co-pet-baseline
 ```
+
+详细报告：[docs/performance.md](docs/performance.md) · [docs/architecture.md](docs/architecture.md)。
 
 ## 📁 目录结构
 
 ```text
 dsh-co-pet/
-├─ plugin/            # DSH 插件（cordis bundle，纯 ESM 无构建）
-│  ├─ index.js        # 事件订阅（global:true）+ agents 轮询 + sessionTitle + webServer 路由 + 生命周期
-│  ├─ state.js        # 状态机（纯逻辑，可单测）：门闩/展示态分层 + 完成去抖 + 会话标题
-│  ├─ visibility.js   # Web 开关（开启=spawn/关闭=pet/quit，持久化）
-│  ├─ channel.js      # UDP + 状态文件双通道
-│  ├─ client.js       # 浏览器端：侧边栏电源开关按钮（__ModuleLoader__ bundle）
-│  ├─ cordis.patch.yml
-│  └─ test/           # 插件单测（state 48 / visibility 8 / inject 2）
-├─ pet/               # 桌宠应用（Python 3.11 + PySide6）
-│  ├─ pet_app.py      # 主窗口/动画/气泡/托盘/单实例锁
-│  ├─ state_listener.py  # 事件监听（UDP+文件）、词汇表、日志落盘
-│  ├─ pet_loader.py   # 宠物包扫描与精灵图加载
-│  ├─ pet_style.py    # Codex 样式与 QSS
-│  ├─ test_*.py       # 冒烟 / 气泡 / 模型 / 刷新 / 样式测试（无 GUI）
-│  └─ pets/           # 宠物包（yuexinmiao / deepseek 随仓库分发）
-├─ scripts/           # install / uninstall / build / e2e_feed
-└─ docs/architecture.md
+  plugin/                 # DSH 0.4 Host + Web Client 插件（bundle patch、locale、icon）
+  pet/                    # Python/PySide6 桌宠：动画模型、配置、监听、设置页、测试
+    animation_model.py    # 纯逻辑：动作/触发/播放时钟/校验
+    pet_config.py         # 配置默认值、迁移、原子保存
+    pet_settings.py       # 右键设置页 + 动作预览
+    pet_app.py            # 窗口、气泡、动画绘制、交互
+    state_listener.py     # 本机 TCP 事件监听（selector 线程）
+    pet_loader.py         # 宠物扫描/单宠物解码
+  scripts/                # 安装/卸载/构建/提示音生成
+  benchmarks/             # 可复现基线与结果 JSON
+  docs/                   # 架构、性能报告
 ```
 
-## 🔍 故障排查
+## 🔒 隐私与安全
 
-- **DSH 启动很慢（`npx ... dsh web` 卡 1 分钟+）**：检查 `~/.npmrc` 是否残留死代理配置（`proxy` / `https-proxy` 指向未运行的本地代理，如 `127.0.0.1:7892`）——npx 每次启动都会等代理连接超时（实测 70s）。删除或注释对应行即可；或用 `node <npx缓存路径>/node_modules/@deepseek-ai/dsh/lib/bin.js web` 直启绕过（0.1s）。
-- **桌宠状态不对**：看 `~/.dsh/dsh-pet-state.debug.json`（插件每 5s 快照：mode/运行集合/最近 40 条输入输出事件）与 `~/.dsh/dsh-pet.log`（桌宠收到的每条事件）。
-- **按钮无效**：确认只有一个桌宠实例（进程自带单实例锁）；`http://127.0.0.1:3080/pet-bridge/state` 应返回 `{"visible":true}`。
-- **完成不庆祝**：确认任务确实结束（GUI 无进行中任务）；goal 会话只认 goal complete。
+- 插件只在 `127.0.0.1` 上连接桌宠（桌宠只监听回环 TCP），不把会话内容发到网络；桌宠不调用 LLM。
+- 桌面设置页与配置都在本机；提示音由 `scripts/make_sounds.py` 本地合成。
+- Web 开关路由仍受 DSH 同源登录态保护；没有绕过 DSH 鉴权的旁路。
 
 ## License
 
-MIT（代码）。宠物素材均来自开源社区，仅供学习交流（见包内说明）。
+MIT。宠物素材版权归原作者，随仓库分发仅作演示；许可证详见 [LICENSE](LICENSE) 与宠物包内说明。

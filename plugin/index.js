@@ -1,26 +1,31 @@
-// dsh-pet-bridge — DeepSeek Harness 桌宠桥接插件。
+// dsh-pet-bridge — DeepSeek Harness 桌宠桥接插件（DSH 0.4.x）。
 //
-// 订阅 DSH 生命周期事件（agent/status、session/event、agent/error、goal），
-// 经 PetBridgeState 状态机转换为桌宠事件，通过 UDP + 状态文件推送
-// 给桌宠应用（pet/），并可选在 DSH 启动时自动拉起桌宠。
+// 事件来源（DSH 进程内事件，不做任何轮询）：
+//   agent/status、agent/created、agent/disposed、agent/error、
+//   agent/assistant-stream（实时 token 流）、session/event（session/title、
+//   goal/change、tool/call、approval/* 等）。
+// 输出：PetBridgeState 状态机 → PetChannel 本机 TCP 长连接（换行分帧 JSON）
+// → 桌宠进程。反向：桌宠进程经同一连接发送 {"command":"interrupt"} →
+// 中断当前 running 的 agent。旧的 UDP、状态文件、命令文件、debug 快照与
+// 30 秒保活心跳全部淘汰。
 //
 // Web GUI 控制：
 //   - 插件自带浏览器端 client bundle（plugin/client.js），在侧边栏底部
 //     注册桌宠开关按钮（sidebar.footer.action 插槽）；
-//   - 按钮经同源 HTTP 调用本插件注册的 /pet-bridge/* 路由，控制桌宠
-//     窗口显示/隐藏（PetVisibility：持久化 + pet/visibility 事件）。
+//   - 按钮经同源 HTTP 调用本插件注册的 /pet-bridge/* 路由，控制桌宠开关
+//     （PetVisibility：持久化 + pet/visibility 事件）。
 //
 // 安装：
 //   dsh plugin --profile web add <本插件目录或包名>
 // 配置（profile 的 cordis.patch.yml 或插件 config）：
-//   port: 47890                桌宠 UDP 端口
-//   stateFile: ~/.dsh/dsh-pet-state.json
+//   port: 47890                桌宠进程本地 TCP 服务端口
+//   visibilityFile: 开关意图持久化文件（默认 ~/.dsh/dsh-pet-visibility.json）
 //   petPath: <DshPet.exe 路径>  随 DSH 启动桌宠（也可用环境变量 DSH_PET_PATH）
-//   autoLaunch: true
+//   petArgs: []                启动桌宠的参数（开发模式传 pet_app.py 路径）
+//   autoLaunch: true           是否随 DSH 自动拉起桌宠
 //   completionQuietMs: 8000    目标完成后的静默去抖窗口
-//   idleTimeoutMs: 90000       空闲兜底
+//   idleTimeoutMs: 300000      空闲兜底（极端防御，每 60s tick 检查一次）
 import { spawn } from "node:child_process";
-import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { PetChannel } from "./channel.js";
@@ -36,21 +41,90 @@ export const name = "dsh-pet-bridge";
 // headless），插件会加载失败；web/桌面 GUI profile 均自带该服务。
 export const inject = ["webServer"];
 
+// 子代理会话中同样代表“有工作在发生”的持久会话事件（只刷新活动时间，
+// 不产生桌宠事件；实时 token 流另由 agent/assistant-stream 的 onStream 处理）。
+const ACTIVITY_TYPES = new Set([
+  "turn/start",
+  "step/start",
+  "step/end",
+  "assistant/chunk", // DSH 旧持久事件：非核心，仅保留兼容处理
+  "assistant/message",
+  "request/header",
+  "request/context",
+  "tool/call",
+  "tool/result",
+  "todo/write",
+]);
+
+const expandHome = (p) => {
+  if (p === "~") return os.homedir();
+  if (p.startsWith("~/") || p.startsWith("~\\")) {
+    return path.join(os.homedir(), p.slice(2));
+  }
+  return p;
+};
+
 export function apply(ctx, config = {}) {
   const logger = ctx.logger ?? console;
 
-  const channel = new PetChannel({
-    port: config.port ?? 47890,
-    stateFile: config.stateFile,
-    logger,
-  });
+  // 顶层会话判定：子代理会话 header 带 origin:'subagent' / delegationDepth；
+  // side/rewind 子会话同样不算普通顶层会话（与旧逻辑一致）。
+  const isRootSession = (session) =>
+    Boolean(session) && !session.header?.origin && session.header?.delegationDepth === undefined;
+  const isRootAgent = (agent) => isRootSession(agent?.session);
+
+  let bridge = null;
+  let visibility = null;
+  let agentsService = null;
+  let titleService = null;
+  let petProc = null;
+  let disposing = false;
+
+  // 顶层（根）agent id 集合：启动时用 agents.list() 一次性建立，之后由
+  // agent/created、agent/disposed 维护（当前 DSH 已没有 agents.roots()）。
+  // DSH 中 agent.id 与 session.id 相同，可直接用于 session/event 路由。
+  const rootIds = new Set();
+  const syncRoots = () => bridge?.setRootAgents([...rootIds]);
+
+  /** 把新出现的顶层 agent 记入根集合。 */
+  const rememberRoot = (agent) => {
+    if (typeof agent?.id !== "string" || !agent.id || !isRootAgent(agent)) return;
+    if (rootIds.has(agent.id)) return;
+    rootIds.add(agent.id);
+    syncRoots();
+  };
+
+  // —— 桌宠用户命令（反向 TCP 帧）——
+  // 桌宠点击气泡右侧中断圆圈 → 经 TCP 发 {"command":"interrupt"} → 本插件
+  // 立刻找 running 的 agent 调 cancel(keepInbox) 中断当前回合（保留输入）。
+  // DSH 无真正的暂停/恢复 API（goal 暂停只停自动续跑），故仅提供中断。
+  const runPetCommand = (cmd) => {
+    if (cmd !== "interrupt") return;
+    // agents 服务若在插件加载时尚未就绪，收到命令时再试一次（不阻塞、失败即忽略）。
+    if (!agentsService) agentsService = getOptional("agents");
+    let running;
+    try {
+      running = agentsService?.list?.()?.find((a) => a?.status === "running");
+    } catch (err) {
+      logger.debug?.(`[dsh-pet-bridge] 中断命令查询 agents 失败: ${err?.message ?? err}`);
+      running = undefined;
+    }
+    if (!running) {
+      logger.info?.("[dsh-pet-bridge] 中断命令：无运行中的 agent，忽略");
+      return;
+    }
+    try {
+      running.cancel?.({ kind: "user" }, { keepInbox: true });
+      logger.info?.("[dsh-pet-bridge] 已中断当前回合（保留输入）");
+    } catch (err) {
+      logger.warn?.(`[dsh-pet-bridge] 回合中断失败: ${err?.message ?? err}`);
+    }
+  };
 
   // —— 桌宠进程生命周期（autoLaunch / Web 开关共用）——
-  let petProc = null;
-  let disposing = false; // DSH 卸载中：kill 桌宠不算"非主动退出"，不同步开关状态
   const petPath = config.petPath || process.env.DSH_PET_PATH;
   const launchPet = () => {
-    if (!petPath || petProc && !petProc.killed) return petProc;
+    if (!petPath || (petProc && !petProc.killed)) return petProc;
     try {
       const proc = spawn(path.resolve(petPath), config.petArgs ?? [], {
         stdio: "ignore",
@@ -59,27 +133,18 @@ export function apply(ctx, config = {}) {
       });
       proc.on("error", (err) => {
         logger.warn?.(`[dsh-pet-bridge] 启动桌宠失败: ${err.message}`);
+        if (petProc === proc) petProc = null;
+        if (!disposing) visibility?.onPetExited();
       });
       proc.on("exit", () => {
         petProc = null;
         // 桌宠退出（手动退出/崩溃/被关闭）：同步 GUI 开关状态；
         // DSH 自身卸载时的 kill 除外（下次启动仍按上次意图恢复）。
-        if (!disposing) visibility.onPetExited();
+        if (!disposing) visibility?.onPetExited();
       });
       petProc = proc;
-      // 桌宠刚启动：延迟同步当前状态（等它完成 UDP 绑定；状态文件通道兜底）。
-      // 先发 SessionStart（idle 基准），再按当前 mode 发对应事件——
-      // 否则新桌宠只能等 30s 心跳才知道状态，且状态文件残留的
-      // agent_message 会把桌宠带进 running。
-      setTimeout(() => {
-        if (disposing || petProc !== proc) return; // 已被清理或换新实例
-        channel.send("SessionStart", "DSH 已启动");
-        if (bridge.mode === "running" || bridge.mode === "review") {
-          channel.send("AgentStart", "任务进行中");
-        } else if (bridge.mode === "waiting") {
-          channel.send("AgentStop", "等待你的输入");
-        }
-      }, 1500).unref?.();
+      // 不再延迟发送快照：PetChannel 会在 TCP 连上（初次连接或重连）时
+      // 调 onConnect，由 bridge.syncEvents() 统一 resync 当前状态。
       return proc;
     } catch (err) {
       logger.warn?.(`[dsh-pet-bridge] 启动桌宠失败: ${err.message}`);
@@ -87,33 +152,45 @@ export function apply(ctx, config = {}) {
     }
   };
 
-  // 桌宠开关（Web 按钮 + 持久化；开启=进程运行，关闭=进程退出）
-  const visibility = new PetVisibility({
+  // —— 输出通道（本机 TCP；非阻塞、自动重连、不写任何文件）——
+  const channel = new PetChannel({
+    port: config.port ?? 47890,
+    logger,
+    onConnect: () => {
+      // 初次连接与每次重连都先重发当前状态快照（纯内存计算，不改状态）：
+      // SessionStart → 按 bridge.mode 的 AgentStart/AgentStop/patch_apply →
+      // 重发 taskTitle 的 SessionTitle。随后 PetChannel 按序 flush 排队消息。
+      for (const item of bridge.syncEvents()) {
+        channel.send(item.event, item.detail);
+      }
+    },
+    onCommand: (frame) => {
+      runPetCommand(typeof frame === "string" ? frame : frame?.command);
+    },
+  });
+
+  // —— 桌宠开关（Web 按钮 + 持久化；开启=进程运行，关闭=进程退出）——
+  visibility = new PetVisibility({
     file: config.visibilityFile
-      ? path.resolve(config.visibilityFile.replace(/^~[\\/]?/, `${os.homedir()}/`))
+      ? path.resolve(expandHome(config.visibilityFile))
       : undefined,
     channel,
     spawn: launchPet,
+    terminate: () => {
+      if (petProc && !petProc.killed) {
+        try {
+          petProc.kill();
+        } catch (err) {
+          logger.warn?.(`[dsh-pet-bridge] 终止桌宠进程失败: ${err?.message ?? err}`);
+        }
+      }
+    },
     onLog: (msg) => logger.info?.(`[dsh-pet-bridge] ${msg}`),
   });
   visibility.load();
 
-  // 诊断快照文件：插件每 5 秒把内部状态（mode/运行集合/最近事件历史）
-  // 原子写入该文件。复现"状态错乱"时查看此文件即可定位插件视角。
-  const debugStateFile = config.debugStateFile
-    ? path.resolve(config.debugStateFile.replace(/^~[\\/]?/, `${os.homedir()}/`))
-    : path.join(os.homedir(), ".dsh", "dsh-pet-state.debug.json");
-  const writeSnapshot = (snap) => {
-    try {
-      const tmp = `${debugStateFile}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(snap, null, 2));
-      fs.renameSync(tmp, debugStateFile);
-    } catch (err) {
-      logger.debug?.(`[dsh-pet-bridge] 快照写入失败: ${err.message}`);
-    }
-  };
-
-  const bridge = new PetBridgeState({
+  // —— 状态机（纯逻辑；不再传 onSnapshot，调试快照文件已废弃）——
+  bridge = new PetBridgeState({
     quietMs: config.completionQuietMs ?? 8000,
     idleMs: config.idleTimeoutMs ?? 300000, // 5 分钟无活动才兜底（长静默任务不误判）
     onEvent: (event, detail) => {
@@ -121,185 +198,161 @@ export function apply(ctx, config = {}) {
       channel.send(event, detail);
     },
     onAction: (text, status, kind) => {
-      logger.debug?.(`[dsh-pet-bridge] → action ${kind} ${status} "${text.slice(0, 40)}"`);
+      logger.debug?.(`[dsh-pet-bridge] → action ${kind} ${status} "${String(text).slice(0, 40)}"`);
       channel.send("action", text, status, kind);
     },
     onLog: (msg) => logger.info?.(`[dsh-pet-bridge] ${msg}`),
-    onSnapshot: writeSnapshot,
   });
 
-  // 顶层会话判定：子代理会话 header 带 origin:'subagent' / delegationDepth
-  const isRootSession = (session) =>
-    !session.header?.origin && session.header?.delegationDepth === undefined;
+  // —— 可选服务：没有 agents / sessionTitle 时也不能让插件加载失败 ——
+  const getOptional = (serviceName) => {
+    try {
+      return ctx.get?.(serviceName) ?? null;
+    } catch (err) {
+      logger.debug?.(`[dsh-pet-bridge] 可选服务 ${serviceName} 不可用: ${err?.message ?? err}`);
+      return null;
+    }
+  };
+  agentsService = getOptional("agents");
+  titleService = getOptional("sessionTitle");
 
-  // 子代理会话中同样代表“有工作在发生”的活动事件（不产生状态事件）
-  const ACTIVITY_TYPES = new Set([
-    "turn/start",
-    "step/start",
-    "step/end",
-    "assistant/chunk",
-    "assistant/message",
-    "request/header",
-    "request/context",
-    "tool/call",
-    "tool/result",
-    "todo/write",
-  ]);
+  // —— 启动一次性初始化（替代旧的 1s agents 轮询 / 标题轮询）——
+  let initialAgents = [];
+  try {
+    const list = agentsService?.list?.();
+    if (Array.isArray(list)) initialAgents = list;
+  } catch (err) {
+    logger.debug?.(`[dsh-pet-bridge] 初始 agents.list() 失败: ${err?.message ?? err}`);
+  }
+  for (const a of initialAgents) {
+    if (typeof a?.id === "string" && a.id && isRootAgent(a)) rootIds.add(a.id);
+  }
+  syncRoots();
+  // running 初始集合静默建立（不产生排队事件）：连上桌宠后由 syncEvents()
+  // 按当前 mode 发送 AgentStart/AgentStop/patch_apply，避免重复/陈旧事件。
+  bridge.onAgentsSnapshot(
+    initialAgents.map((a) => ({ id: a?.id, status: a?.status })),
+    { silent: true },
+  );
+  // 当前 running 顶层会话的标题：只读一次 sessionTitle.get(session)；
+  // 之后标题变化全部来自 session/title 事件（实时，不再每秒轮询）。
+  const initialRunningRoot = initialAgents.find(
+    (a) => a?.status === "running" && isRootAgent(a),
+  );
+  if (initialRunningRoot && typeof titleService?.get === "function") {
+    try {
+      const snap = titleService.get(initialRunningRoot.session);
+      if (snap?.title) bridge.onSessionTitle(snap.title, { silent: true });
+    } catch (err) {
+      logger.debug?.(`[dsh-pet-bridge] 初始会话标题读取失败: ${err?.message ?? err}`);
+    }
+  }
 
-  // 任一 agent（含子代理）状态变化。agent/status 经 dsh-scope 分发时
-  // payload 带 agent 对象；个别路径只 emit {status}，防御性取 id。
-  // { global: true }：跳出 scoped 上下文过滤，确保收到所有 agent 的
-  // 状态（参考官方社区插件 dsh-desktop-pet 的 HarnessBridge 写法）。
+  // —— 生命周期事件（进程内；agent/* 与 session/* 用 global 跳出 scoped 过滤）——
+
+  // agent/created：新 agent 加入注册表；顶层会话纳入根集合。
+  ctx.on(
+    "agent/created",
+    ({ agent } = {}) => {
+      rememberRoot(agent);
+    },
+    { global: true },
+  );
+
+  // agent/disposed：agent 已移除；清 running 集合/空时关门闩，根集合同步移除。
+  ctx.on(
+    "agent/disposed",
+    ({ agent } = {}) => {
+      const id = agent?.id;
+      if (typeof id !== "string" || !id) return;
+      if (rootIds.delete(id)) syncRoots();
+      bridge.onAgentDisposed(id);
+    },
+    { global: true },
+  );
+
+  // agent/status：任一 agent（含子代理）运行 ⇄ 空闲；运行门闩的权威信号。
   ctx.on(
     "agent/status",
-    ({ agent, status }) => {
+    ({ agent, status } = {}) => {
       const agentId = agent?.id ?? "unknown";
       logger.debug?.(`[dsh-pet-bridge] agent/status ${agentId} → ${status}`);
+      rememberRoot(agent);
       bridge.onAgentStatus(agentId, status);
     },
     { global: true },
   );
 
+  // agent/error：步骤/轮次错误（与 turn/end(error) 双保险）。
+  ctx.on(
+    "agent/error",
+    ({ error } = {}) => {
+      if (error instanceof Error) {
+        bridge.onFailure(error.message);
+      } else if (error && typeof error === "object" && typeof error.message === "string") {
+        bridge.onFailure(error.message);
+      } else {
+        bridge.onFailure(String(error));
+      }
+    },
+    { global: true },
+  );
+
+  // agent/assistant-stream：进程内实时 token 流（start/chunk/end）。
+  // 每个 token 只做内存内的活动时间刷新（O(1)、无历史/无日志）；仅顶层会话
+  // 每段思考流首个 text-delta/reasoning-delta 出一次“正在思考”动作行；
+  // 子代理的流只刷新活动时间、不出事件。
+  ctx.on(
+    "agent/assistant-stream",
+    ({ agent, frame } = {}) => {
+      const agentId = agent?.id;
+      if (typeof agentId !== "string" || !agentId) return;
+      rememberRoot(agent);
+      bridge.onStream(agentId, frame);
+    },
+    { global: true },
+  );
+
   // 会话日志事件（仅实时追加；重放/种子不触发）。
-  // { global: true }：同 agent/status——不依赖作用域过滤，所有会话
-  // （含非当前/子代理）的事件都可达，由 isRootSession 区分。
+  // 顶层判定：根集合（启动快照 + agent/created|disposed 维护）优先；根集合
+  // 尚未收录时用会话 header 兜底（并补录）。
   ctx.on(
     "session/event",
     (session, event) => {
       if (!event?.type) return;
       const type = event.type;
-      // 输入记录携带 session id 与 header 判定结果，快照可直接回溯
-      // "某事件来自哪个会话、为何被路由为活动/顶层"。
-      const sessionId = session.id ?? String(session);
-      // 顶层判定：agents.roots() 运行时事实优先（恢复会话 header 可能带
-      // origin 残留导致误判），header 判定兜底（roots 集合尚未建立时）。
-      const root = bridge.isRootSessionId(sessionId) || isRootSession(session);
+      const sessionId = session?.id ?? session?.header?.id ?? event.sessionId ?? String(session);
+      let root = bridge.isRootSessionId(sessionId);
+      if (!root && isRootSession(session)) {
+        root = true;
+        if (typeof sessionId === "string" && sessionId && !rootIds.has(sessionId)) {
+          rootIds.add(sessionId);
+          syncRoots();
+        }
+      }
       logger.debug?.(`[dsh-pet-bridge] session/event ${type} root=${root} session=${sessionId}`);
       if (root) {
         bridge.onSessionEvent({ type, data: event.data, sessionId });
       } else if (ACTIVITY_TYPES.has(type)) {
         // 子代理的活动事件：刷新活动时间与运行态，防止长任务期间
-        // 空闲兜底误触发（原版 rollout 高频事件的等价物）
+        // 空闲兜底误触发（不产生桌宠事件）。
         bridge.onActivity(type, sessionId);
       }
     },
     { global: true },
   );
 
-  // 步骤/轮次错误（agent/error 与 turn/end(error) 双保险）
-  ctx.on("agent/error", ({ error }) => {
-    if (error instanceof Error) {
-      bridge.onFailure(error.message);
-    } else {
-      bridge.onFailure(String(error));
-    }
-  });
+  // —— 连接桌宠（显式 start；非阻塞、断线自动重连）——
+  channel.start();
 
-  // 空闲兜底心跳
-  const ticker = setInterval(() => bridge.onTick(), 5000);
+  // 极端空闲兜底：仅保留一个每 60 秒的防御性 tick。没有 agents 轮询、
+  // 没有命令文件轮询、没有 debug 快照写盘、没有 30 秒心跳。
+  const ticker = setInterval(() => bridge.onTick(), 60000);
   ticker.unref?.();
-
-  // agents 服务轮询（权威状态源，1s）：agent/status 事件可能丢失/不送达
-  // （社区实测 dsh-kun-like-pet v4：831 次观测 status 类事件 0 次），
-  // 轮询校正 runningAgents——补事件丢失、除"卡 running"。
-  let agentsService = null;
-  let titleService = null;
-  try {
-    agentsService = ctx.get("agents");
-    titleService = ctx.get("sessionTitle");
-  } catch {
-    agentsService = null;
-    titleService = null;
-  }
-  const agentsPoll = setInterval(() => {
-    try {
-      const list = agentsService?.list?.();
-      if (Array.isArray(list)) {
-        bridge.onAgentsSnapshot(list.map((a) => ({ id: a?.id, status: a?.status })));
-      }
-      // 顶层 agent 集合（agents.roots()）：会话路由判定用——比 header
-      // 判定可靠（恢复会话 header 可能带 origin 残留，导致顶层会话被
-      // 误判为子代理，AI 总结/完成永不触发——本环境已实测复现）。
-      const roots = agentsService?.roots?.();
-      if (Array.isArray(roots)) {
-        bridge.setRootAgents(roots.map((a) => a?.id).filter(Boolean));
-      }
-      // 会话标题同步（气泡第一行黑体 = 侧边栏标题）：跟随"正在运行的
-      // 顶层会话"，无运行中时跟随"最近活动的顶层会话"（避免多会话
-      // 并存时取错标题），全都没有时保持上次值。
-      if (titleService && Array.isArray(roots) && roots.length > 0) {
-        let chosen = roots.find((a) => a?.status === "running");
-        if (!chosen) {
-          const recentId = bridge.getMostRecentRootId();
-          chosen = roots.find((a) => a?.id === recentId) ?? roots[0];
-        }
-        if (chosen) {
-          try {
-            const snap = titleService.get(chosen.session);
-            if (snap?.title) {
-              bridge.onSessionTitle(snap.title);
-            }
-          } catch {
-            // 标题读取失败：保持上次值
-          }
-        }
-      }
-    } catch {
-      // 服务暂时不可用：跳过本轮
-    }
-  }, 1000);
-  agentsPoll.unref?.();
-
-  // 活动心跳：running/review 期间每 30 秒向桌宠发一次空事件，
-  // 刷新桌宠端 90s 空闲兜底（长推理/子代理长跑时桌面端无语义事件可收）
-  const heartbeat = setInterval(() => bridge.heartbeat(), 30000);
-  heartbeat.unref?.();
-
-  // —— 桌宠用户命令（中断任务）——
-  // 桌宠点击气泡右侧中断圆圈 → 写 ~/.dsh/dsh-pet-command.json → 本插件
-  // 轮询执行：agent.cancel(keepInbox) 中断当前回合（保留输入消息）。
-  // 注：DSH 无真正的暂停/恢复 API（goal 暂停只停自动续跑），故仅提供中断。
-  const COMMAND_FILE = path.join(os.homedir(), ".dsh", "dsh-pet-command.json");
-  let lastCommandSig = null;
-  const runPetCommand = (cmd) => {
-    if (cmd === "interrupt") {
-      const running = agentsService
-        ?.list?.()
-        ?.find((a) => a?.status === "running");
-      if (!running) {
-        logger.info?.("[dsh-pet-bridge] 中断命令：无运行中的 agent，忽略");
-        return;
-      }
-      try {
-        running.cancel?.({ kind: "user" }, { keepInbox: true });
-        logger.info?.("[dsh-pet-bridge] 已中断当前回合（保留输入）");
-      } catch (err) {
-        logger.warn?.(`[dsh-pet-bridge] 回合中断失败: ${err.message}`);
-      }
-    }
-  };
-  const commandPoll = setInterval(() => {
-    try {
-      const stat = fs.statSync(COMMAND_FILE);
-      const sig = `${stat.mtimeMs}:${stat.size}`;
-      if (sig === lastCommandSig) return;
-      const data = JSON.parse(fs.readFileSync(COMMAND_FILE, "utf8"));
-      lastCommandSig = sig;
-      if (data && typeof data.cmd === "string") {
-        runPetCommand(data.cmd);
-      }
-    } catch {
-      // 文件不存在或解析失败：忽略
-    }
-  }, 500);
-  commandPoll.unref?.();
-
-  // 启动：通知桌宠进入空闲
-  bridge.onBoot();
 
   // —— Web GUI 控制路由（同源 HTTP，由 client.js 按钮调用）——
   // inject 已声明 webServer（见文件头），此处防御性判断保留：即使将来
-  // 有人把 inject 改为可选，也能降级为仅 UDP 控制而不至于加载失败。
+  // 有人把 inject 改为可选，也能降级为仅 TCP 控制而不至于加载失败。
   if (ctx.webServer) {
     ctx.effect?.(
       () => {
@@ -338,37 +391,36 @@ export function apply(ctx, config = {}) {
                 }
                 respond(404, { error: "not found" });
               } catch (err) {
-                logger.warn?.(`[dsh-pet-bridge] /pet-bridge 处理失败: ${err.message}`);
-                respond(500, { error: String(err.message ?? err) });
+                logger.warn?.(`[dsh-pet-bridge] /pet-bridge 处理失败: ${err?.message ?? err}`);
+                respond(500, { error: String(err?.message ?? err) });
               }
             },
           });
         } catch (err) {
-          logger.warn?.(`[dsh-pet-bridge] webServer 路由注册失败: ${err.message}`);
+          logger.warn?.(`[dsh-pet-bridge] webServer 路由注册失败: ${err?.message ?? err}`);
           return () => {};
         }
       },
       "pet-bridge: web routes",
     );
   } else {
-    logger.warn?.("[dsh-pet-bridge] webServer 服务不可用，Web 开关按钮将无法工作（仅 UDP 控制可用）");
+    logger.warn?.(
+      "[dsh-pet-bridge] webServer 服务不可用，Web 开关按钮将无法工作（仅 TCP 控制可用）",
+    );
   }
 
-  // —— 随 DSH 启动桌宠（仅当上次开关状态为"开启"）——
+  // —— 随 DSH 启动桌宠（仅当上次开关状态为“开启”）——
   if (config.autoLaunch !== false && visibility.current()) {
     launchPet();
   }
 
   // 清理：cordis 4 没有 "dispose" 事件——插件卸载清理必须用 ctx.effect
-  // 注册 disposer（ctx.on("dispose") 永远不会触发，会导致 UDP socket/
-  // 定时器/桌宠进程在热卸载时泄漏）。
+  // 注册 disposer（ctx.on("dispose") 永远不会触发，会导致 socket/定时器/
+  // 桌宠进程在热卸载时泄漏）。
   ctx.effect(
     () => () => {
       disposing = true; // 主动收尾：kill 桌宠不触发开关状态同步
       clearInterval(ticker);
-      clearInterval(heartbeat);
-      clearInterval(agentsPoll);
-      clearInterval(commandPoll);
       bridge.dispose();
       channel.close();
       if (petProc && !petProc.killed) {

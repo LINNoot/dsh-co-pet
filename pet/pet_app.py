@@ -1,36 +1,62 @@
 # -*- coding: utf-8 -*-
-"""DSH 桌宠 — 主程序（DeepSeek Harness 版）。
+"""DSH 桌宠 — 主程序（DeepSeek Harness 0.4 适配版）。
 
-透明置顶小窗口，按 Codex 宠物规则播放 ``pets/<name>/`` 精灵图动画，
-通过本地 UDP / 状态文件接收 DSH 插件 ``dsh-pet-bridge`` 推送的事件，
-自动切换动画状态。不依赖任何 Codex 组件。
+透明小窗口按 Codex 宠物契约显示精灵动画，经本地 TCP 接收
+``dsh-pet-bridge`` 的语义事件。右键打开完整的自定义设置页（外观 / 动作 /
+通用），所有旧菜单功能都保留在页面里。
 
-用法：
-    pythonw pet_app.py [--pet <name>] [--scale 1.0] [--port 47890]
-
-与 Codex 版的差异：
-- 移除“随 Codex 启动”watcher（由 DSH 插件在启动时拉起桌宠）；
-- 状态词汇表修正（agentstop 等），未知事件不再重置为 idle；
-- review（审阅）状态可真正触发；
-- 气泡文案面向 DeepSeek Harness；
-- 单实例锁（防双开）；支持 pet/visibility 窗口显隐、pet/quit 退出；
-- 运行日志落盘 ~/.dsh/dsh-pet.log。
+架构要点：
+* 业务状态（mode）与动画槽位（slot）解耦，触发逻辑只能从固定枚举中选择；
+* 动画帧直接从一张 QImage 的源矩形绘制，按需分辨率加载当前宠物；
+* 每个动作可独立设置帧数、单帧时长、一次性播放时长、名称与触发条件；
+* 定时器只在窗口可见且动画进行时运行。
 """
 from __future__ import annotations
 
 import argparse
 import html
-import json
 import os
+import random
+import shutil
 import sys
 import time
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 
-from pet_loader import STANDARD_STATES, Pet, pil_to_qimage, scan_pets
+from animation_model import (
+    DEFAULT_ACTION_TRIGGERS,
+    ONESHOT_TRIGGERS,
+    PERSISTENT_TRIGGERS,
+    SLOT_LABELS,
+    STANDARD_STATES,
+    TRIGGER_LABELS,
+    ClipPlayback,
+    default_action,
+    normalize_actions,
+    resolve_actions,
+)
+from pet_config import (
+    DEFAULT_CONFIG,
+    default_config,
+    load_config,
+    normalize_config,
+    save_config,
+)
+from pet_loader import Pet, PetInfo, inspect_pet, load_pet, scan_pets
+from pet_log import configure as configure_log
+from pet_log import log as _log
 from pet_style import FONT_FAMILIES, apply_codex_style
-from PySide6.QtCore import QRect, QRectF, QSharedMemory, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QPoint, QRect, QRectF, QSharedMemory, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QFontMetrics,
+    QIcon,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QGraphicsDropShadowEffect,
@@ -39,7 +65,7 @@ from PySide6.QtWidgets import (
     QSystemTrayIcon,
     QWidget,
 )
-from state_listener import DEFAULT_PORT, STATE_FILE, StateListener, _log
+from state_listener import DEFAULT_PORT, StateListener
 
 if getattr(sys, "frozen", False):
     APP_DIR = Path(sys.executable).resolve().parent
@@ -47,50 +73,30 @@ else:
     APP_DIR = Path(__file__).resolve().parent
 
 CONFIG_FILE = APP_DIR / "pet_config.json"
-# 只扫描桌宠所在目录的 pets/（部署目录），不再扫用户目录（~/.dsh/pets）
 APP_PETS_ROOT = APP_DIR
 
-DEFAULT_CONFIG: dict = {
-    "pet": None,
-    "scale": 1,
-    "fps": 10,
-    "port": 47890,
-    "always_on_top": True,
-    "show_status_text": False,
-    "show_bubble": True,
-    "x": None,
-    "y": None,
-}
-
-# —— 气泡排版（原版 Codex 样式：白色胶囊 + 柔和投影）——
-# 常量值与原版反汇编逐一核对（BUBBLE_SHADOW_M=20 等），复刻原版观感。
-BUBBLE_MAX_WIDTH = 480          # 气泡最大宽度（px）
-BUBBLE_PAD_X = 12               # 水平内边距
-BUBBLE_PAD_TOP = 5              # 上内边距
-BUBBLE_PAD_BOTTOM = 6           # 下内边距
-BUBBLE_TITLE_H = 19             # 标题行高（13px 粗体）
-BUBBLE_LINE_H = 18              # 摘要行高（13px）
-BUBBLE_GAP = 0                  # 标题与摘要间距
-BUBBLE_SHADOW_M = 20            # 投影外扩边距
-BUBBLE_SHADOW_EXTRA = 6         # 底部投影额外边距
-BUBBLE_CIRCLE_D = 36            # 状态圆圈直径（略大，与右侧圆弧同心）
-BUBBLE_CIRCLE_GAP = 6           # 圆圈与文字间距
+# —— 气泡排版（保持旧版视觉规格）——
+BUBBLE_MAX_WIDTH = 480
+BUBBLE_PAD_X = 12
+BUBBLE_PAD_TOP = 5
+BUBBLE_PAD_BOTTOM = 6
+BUBBLE_TITLE_H = 19
+BUBBLE_LINE_H = 18
+BUBBLE_GAP = 0
+BUBBLE_SHADOW_M = 20
+BUBBLE_SHADOW_EXTRA = 6
+BUBBLE_CIRCLE_D = 36
+BUBBLE_CIRCLE_GAP = 6
+EDGE_MARGIN = 12
 
 
 class BubbleModel:
-    """气泡内容模型：与动画状态机解耦的纯数据。
+    """气泡内容模型：与动画状态机解耦的纯数据。"""
 
-    业务事件（apply_business / set_action / 中断 / 完成）直接写模型字段，
-    _update_bubble 只做"模型 → 组件"的机械渲染。气泡文案永远等于最后
-    一条业务事件的语义，不再从 _state 动画状态派生（避免"动画状态异常
-    导致气泡文案错/残留"一类耦合 bug）。
-    """
-
-    # 状态短句（气泡第一行 · 后内容）
     PHRASE_THINKING = "思考中"
     PHRASE_REPLYING = "回复中"
     PHRASE_EXECUTING = "执行任务"
-    PHRASE_ANALYZING = "分析代码"  # 原版如此（保留原版行为）
+    PHRASE_ANALYZING = "分析代码"
     PHRASE_WAITING = "等待你的输入"
     PHRASE_WAIT_AUTH = "等待授权确认"
     PHRASE_REVIEW = "等待输入"
@@ -99,7 +105,6 @@ class BubbleModel:
     PHRASE_ERROR = "发生错误"
     PHRASE_DONE = "任务完成"
 
-    # 动作行 → 短句映射（原版语义精确还原）
     ACTION_TO_PHRASE = {
         "正在思考": PHRASE_THINKING,
         "搜索中": PHRASE_ANALYZING,
@@ -110,18 +115,15 @@ class BubbleModel:
     }
 
     def __init__(self):
-        self.title = ""        # 会话标题（仅 user 事件更新）
-        self.phrase = ""       # 状态短句（思考中/已中断/等待授权…）
-        self.body = ""         # 第二行：AI 总结 / 动作行 / 错误描述
-        self.status = "ok"     # ok/warn/error（决定短语与第二行颜色）
-        self.body_color = None  # None=跟随状态色；灰=摘要（Bubble.COLOR_BODY_GRAY）
-        self.visible = False   # 气泡是否显示
-        self.completed = False  # 完成展示（对勾圆圈 + 完成气泡，10s）
-
-    # ------------------------------------------------------------------ 事件写入
+        self.title = ""
+        self.phrase = ""
+        self.body = ""
+        self.status = "ok"
+        self.body_color = None
+        self.visible = False
+        self.completed = False
 
     def set_user_prompt(self, title: str):
-        """用户新指令：新一轮任务开始（复位中断/完成，标题更新）。"""
         self.title = title
         self.phrase = self.PHRASE_EXECUTING
         self.body = ""
@@ -130,7 +132,6 @@ class BubbleModel:
         self.visible = True
 
     def set_activity(self, action_text: str, status: str = "ok"):
-        """活动事件（agent_message 等）：按动作行更新短句与第二行。"""
         self.phrase = self.ACTION_TO_PHRASE.get(action_text, self.PHRASE_REPLYING)
         self.status = status if status in ("ok", "warn", "error") else "ok"
         if action_text and action_text != " " and action_text != "收到指令":
@@ -139,7 +140,6 @@ class BubbleModel:
         self.visible = True
 
     def set_waiting(self, title_fallback: str, body: str = "", summary: str = ""):
-        """回合结束等待输入：保留标题 + '等待你的输入'，第二行取 AI 总结优先。"""
         self.title = self.title or title_fallback
         self.phrase = self.PHRASE_WAITING
         self.body = summary or (body if body and body != " " else "")
@@ -148,7 +148,6 @@ class BubbleModel:
         self.visible = True
 
     def set_review(self):
-        """产出代码变更：循环等待审阅。"""
         self.phrase = self.PHRASE_REVIEW
         self.body = self.PHRASE_REVIEW_BODY
         self.status = "ok"
@@ -156,7 +155,6 @@ class BubbleModel:
         self.visible = True
 
     def set_authorization(self, tool_name: str = "工具"):
-        """请求授权：等待授权确认（黄）。"""
         self.phrase = self.PHRASE_WAIT_AUTH
         self.body = f"等待授权：{tool_name}"
         self.status = "warn"
@@ -164,13 +162,11 @@ class BubbleModel:
         self.visible = True
 
     def set_interrupted(self):
-        """用户点击中断圆圈：短句"已中断"。"""
         self.phrase = self.PHRASE_INTERRUPTED
         self.status = "ok"
         self.visible = True
 
     def set_error(self, message: str):
-        """任务失败：'发生错误' + 错误描述（红）。"""
         self.phrase = self.PHRASE_ERROR
         self.body = message or self.PHRASE_ERROR
         self.status = "error"
@@ -178,12 +174,10 @@ class BubbleModel:
         self.visible = True
 
     def set_summary(self, text: str):
-        """AI 总结（第二行，锁定显示，灰）。"""
         self.body = text
         self.body_color = Bubble.COLOR_BODY_GRAY
 
     def set_done(self, summary: str = ""):
-        """完成展示：'任务完成' + AI 总结（灰），对勾圆圈。"""
         self.completed = True
         self.phrase = self.PHRASE_DONE
         self.status = "ok"
@@ -192,20 +186,14 @@ class BubbleModel:
         self.visible = True
 
     def clear_completed(self):
-        """完成展示结束：彻底隐藏气泡与圆圈。"""
         self.completed = False
         self.visible = False
 
 
 class StatusCircle(QLabel):
-    """气泡右侧的状态圆圈：完成绿勾 / 失败红叹号 / 中断灰方块。
-
-    原版交互：hover 时出现同色光晕（外扩 4px、alpha 110），
-    非 hover 时本体缩小 6px；点击（非隐藏态）发出 clicked 信号。
-    """
+    """气泡右侧的状态圆圈：完成绿勾 / 失败红叹号 / 中断灰方块。"""
 
     clicked = Signal()
-
     MODE_HIDDEN = "hidden"
     MODE_DONE = "done"
     MODE_ERROR = "error"
@@ -214,7 +202,6 @@ class StatusCircle(QLabel):
     COLORS: ClassVar[dict[str, tuple[QColor, QColor]]] = {
         MODE_DONE: (QColor("#C7F0D4"), QColor("#22C55E")),
         MODE_ERROR: (QColor("#FDE2E2"), QColor("#F04438")),
-        # 中断：浅灰底 + 深灰图案（底浅于图案，有辨识度）
         MODE_INTERRUPT: (QColor("#E9E9E9"), QColor("#5F6672")),
     }
 
@@ -249,7 +236,6 @@ class StatusCircle(QLabel):
         super().leaveEvent(event)
 
     def mouseReleaseEvent(self, event):
-        # 原版：仅非隐藏态响应点击
         if self._mode != self.MODE_HIDDEN:
             self.clicked.emit()
             event.accept()
@@ -265,7 +251,6 @@ class StatusCircle(QLabel):
         bg, fg = self.COLORS.get(self._mode, (QColor("#E9E9E9"), QColor("#666666")))
         painter.setPen(Qt.PenStyle.NoPen)
         if self._hovered:
-            # 光晕：外扩 4px 的底色圆（alpha 110）
             halo = QRect(-2, -2, BUBBLE_CIRCLE_D + 4, BUBBLE_CIRCLE_D + 4)
             halo_color = QColor(bg)
             halo_color.setAlpha(110)
@@ -277,10 +262,8 @@ class StatusCircle(QLabel):
         painter.setBrush(bg)
         painter.drawEllipse(body_rect)
 
-        # 原版图案坐标按 28px 圆设计：圆圈放大后统一按比例缩放，保持居中美观
         k = BUBBLE_CIRCLE_D / 28.0
         if self._mode == self.MODE_DONE:
-            # 绿勾（原版 28px 坐标等比放大）
             pen = QPen(fg, 2.0 * k, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
             painter.setPen(pen)
             path = QPainterPath()
@@ -289,7 +272,6 @@ class StatusCircle(QLabel):
             path.lineTo(20.0 * k, 9.5 * k)
             painter.drawPath(path)
         elif self._mode == self.MODE_ERROR:
-            # 红叹号（原版 28px 坐标等比放大）
             pen = QPen(fg, 2.4 * k, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
             painter.setPen(pen)
             painter.drawLine(14.0 * k, 8.0 * k, 14.0 * k, 16.5 * k)
@@ -297,17 +279,16 @@ class StatusCircle(QLabel):
             painter.setBrush(fg)
             painter.drawEllipse(QRectF(12.5 * k, 18.5 * k, 3.0 * k, 3.0 * k))
         elif self._mode == self.MODE_INTERRUPT:
-            # 中断：灰色方块（按圆直径动态居中）
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(fg)
-            s = BUBBLE_CIRCLE_D * 0.28  # 方块边长 ≈ 圆直径的 28%
+            s = BUBBLE_CIRCLE_D * 0.28
             off = (BUBBLE_CIRCLE_D - s) / 2.0
             painter.drawRoundedRect(QRectF(off, off, s, s), s * 0.18, s * 0.18)
         painter.end()
 
 
 class BubbleCard(QWidget):
-    """白色胶囊气泡卡片：两端半圆（radius = 高/2），纯白不透明。"""
+    """白色胶囊气泡卡片：两端半圆，纯白不透明。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -319,26 +300,16 @@ class BubbleCard(QWidget):
         body = QRect(0, 0, self.width(), self.height())
         radius = body.height() / 2.0
         path = QPainterPath()
-        path.addRoundedRect(body, radius, radius)
+        path.addRoundedRect(QRectF(body), radius, radius)
         painter.fillPath(path, QColor(255, 255, 255, 255))
         painter.end()
 
 
 class Bubble(QWidget):
-    """任务提示气泡：独立透明置顶窗口，跟随宠物同步移动（原版 Codex 样式）。
-
-    - 白色胶囊卡片（两端半圆）+ 柔和投影（blur 16、向下 4px、黑 24%）；
-    - 第一行：标题（13px 粗体近黑 #1F2328）+ 状态短语（13px 粗体，按状态着色：
-      ok=Codex 绿 #10A37F，warn=警告黄 #FFB000，error=失败红 #F04438，
-      paused=灰）同一行（标题与短语间一个空格）；
-    - 第二行（可选）：摘要（13px，颜色默认跟随状态色，可传入 body_color），
-      单行，超宽逐字截断；
-    - 右侧状态圆圈与右侧圆弧同心；宽高随内容自适应（上限 480px）；
-    - 鼠标悬停气泡时高亮暂停圆圈（hover 时可见，移开隐藏）。
-    """
+    """任务提示气泡：独立透明置顶窗口，跟随宠物同步移动。"""
 
     clicked = Signal()
-    hoverChanged = Signal(bool)  # 鼠标进入/离开气泡（控制暂停圆圈显隐）
+    hoverChanged = Signal(bool)
 
     COLOR_OK = QColor("#10A37F")
     COLOR_WARN = QColor("#FFB000")
@@ -354,15 +325,14 @@ class Bubble(QWidget):
             | Qt.WindowType.WindowStaysOnTopHint
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-
         self._title = ""
         self._status = ""
         self._summary = ""
         self._status_color = self.COLOR_OK
         self._body_color = self.COLOR_OK
         self._hovered = False
+        self._render_key: tuple | None = None
 
-        # 阴影胶囊（底层）
         self._shadow_card = BubbleCard(self)
         self._shadow_card.setGeometry(BUBBLE_SHADOW_M, BUBBLE_SHADOW_M, 100, 40)
         shadow = QGraphicsDropShadowEffect(self._shadow_card)
@@ -371,7 +341,6 @@ class Bubble(QWidget):
         shadow.setColor(QColor(0, 0, 0, 60))
         self._shadow_card.setGraphicsEffect(shadow)
 
-        # 内容容器（透明，承载圆圈与文字）
         self._card = QWidget(self)
         self._card.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.circle = StatusCircle(self._card)
@@ -395,8 +364,6 @@ class Bubble(QWidget):
         self._body_label.setFont(body_font)
         self._body_label.setWordWrap(False)
 
-    # ------------------------------------------------------------- hover
-
     def enterEvent(self, event):
         if not self._hovered:
             self._hovered = True
@@ -409,23 +376,15 @@ class Bubble(QWidget):
             self.hoverChanged.emit(False)
         super().leaveEvent(event)
 
-    # ------------------------------------------------------------- 排版
-
     @staticmethod
     def _elide_line(fm: QFontMetrics, text: str, max_w: int) -> str:
-        """单行截断（原版复刻）：逐字符累积（用省略号宽做余量），
-        超宽截断并在末尾补省略号 "…"。"""
+        """Native single-line elision (replaces the old per-character Python loop)."""
         text = (text or "").strip()
         if not text:
             return ""
         if fm.horizontalAdvance(text) <= max_w:
             return text
-        out = ""
-        for ch in text:
-            if fm.horizontalAdvance(out + ch + "…") > max_w:
-                break
-            out += ch
-        return out + "…" if out else "…"
+        return fm.elidedText(text, Qt.TextElideMode.ElideRight, max_w)
 
     def set_content(
         self,
@@ -434,24 +393,36 @@ class Bubble(QWidget):
         body: str = "",
         status: str = "ok",
         body_color: QColor | None = None,
-    ):
-        """设置气泡内容；status: ok / warn / error / paused。"""
+    ) -> bool:
+        """Render content; return False when the render key is unchanged."""
+        if status == "warn":
+            status_color = self.COLOR_WARN
+            resolved_body = body_color if body_color is not None else self.COLOR_WARN
+        elif status == "error":
+            status_color = self.COLOR_ERROR
+            resolved_body = body_color if body_color is not None else self.COLOR_ERROR
+        elif status == "paused":
+            status_color = self.COLOR_BODY_GRAY
+            resolved_body = self.COLOR_BODY_GRAY
+        else:
+            status_color = self.COLOR_OK
+            resolved_body = body_color if body_color is not None else self.COLOR_OK
+
+        render_key = (
+            title,
+            status_phrase,
+            body,
+            status,
+            resolved_body.name() if isinstance(resolved_body, QColor) else None,
+        )
+        if render_key == self._render_key:
+            return False
+        self._render_key = render_key
         self._title = title
         self._status = status_phrase
         self._summary = body
-
-        if status == "warn":
-            self._status_color = self.COLOR_WARN
-            self._body_color = body_color if body_color is not None else self.COLOR_WARN
-        elif status == "error":
-            self._status_color = self.COLOR_ERROR
-            self._body_color = body_color if body_color is not None else self.COLOR_ERROR
-        elif status == "paused":
-            self._status_color = self.COLOR_BODY_GRAY
-            self._body_color = self.COLOR_BODY_GRAY
-        else:  # ok
-            self._status_color = self.COLOR_OK
-            self._body_color = body_color if body_color is not None else self.COLOR_OK
+        self._status_color = status_color
+        self._body_color = resolved_body
 
         total_max_w = BUBBLE_MAX_WIDTH
         circle_space = BUBBLE_CIRCLE_D + BUBBLE_CIRCLE_GAP
@@ -467,16 +438,20 @@ class Bubble(QWidget):
         status_seg = " · " + status_phrase if status_phrase else ""
         status_w = status_fm.horizontalAdvance(status_seg) if status_seg else 0
 
-        # 标题：给状态短语预留宽度后单行截断（最小 30px）
         title_max = max(30, body_max_w - status_w)
         title = self._elide_line(title_fm, title, title_max)
         title_w = title_fm.horizontalAdvance(title)
 
-        # 摘要：单行截断
         body = self._elide_line(body_fm, body, body_max_w)
         body_w = body_fm.horizontalAdvance(body)
 
-        width = max(56, min(total_max_w, max(title_w + status_w, body_w) + 2 * BUBBLE_PAD_X + circle_space))
+        width = max(
+            56,
+            min(
+                total_max_w,
+                max(title_w + status_w, body_w) + 2 * BUBBLE_PAD_X + circle_space,
+            ),
+        )
 
         esc_title = html.escape(title)
         esc_status = html.escape(status_phrase)
@@ -487,7 +462,6 @@ class Bubble(QWidget):
             rich += (
                 f'<span style="color:{self._status_color.name()}; font-size:13px; font-weight:bold;"> · {esc_status}</span>'
             )
-        self._title_label.setStyleSheet("background: transparent;")
         self._title_label.setText(rich)
 
         cursor_y = BUBBLE_PAD_TOP
@@ -498,13 +472,17 @@ class Bubble(QWidget):
         if body:
             self._body_label.setStyleSheet(f"color: {self._body_color.name()}; background: transparent;")
             self._body_label.setText(body)
-            self._body_label.setGeometry(BUBBLE_PAD_X, cursor_y + BUBBLE_GAP, width - 2 * BUBBLE_PAD_X, body_h)
+            self._body_label.setGeometry(
+                BUBBLE_PAD_X, cursor_y + BUBBLE_GAP, width - 2 * BUBBLE_PAD_X, body_h
+            )
             cursor_y += BUBBLE_GAP + body_h
         else:
             self._body_label.setText("")
 
         height = cursor_y + BUBBLE_PAD_BOTTOM
-        self.setFixedSize(width + 2 * BUBBLE_SHADOW_M, height + 2 * BUBBLE_SHADOW_M + BUBBLE_SHADOW_EXTRA)
+        self.setFixedSize(
+            width + 2 * BUBBLE_SHADOW_M, height + 2 * BUBBLE_SHADOW_M + BUBBLE_SHADOW_EXTRA
+        )
         self._shadow_card.setGeometry(BUBBLE_SHADOW_M, BUBBLE_SHADOW_M, width, height)
         self._card.setGeometry(BUBBLE_SHADOW_M, BUBBLE_SHADOW_M, width, height)
 
@@ -514,71 +492,58 @@ class Bubble(QWidget):
             int((height - BUBBLE_CIRCLE_D) / 2.0),
         )
         self.update()
-
-
-def load_config(path) -> dict:
-    config = dict(DEFAULT_CONFIG)
-    try:
-        data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError):
-        return config
-    if isinstance(data, dict):
-        config.update(data)
-    return config
-
-
-def save_config(path, config) -> None:
-    try:
-        Path(path).write_text(
-            json.dumps(config, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-    except OSError:
-        pass
-
-
-COMMAND_FILE = Path(os.path.expanduser("~")) / ".dsh" / "dsh-pet-command.json"
-
-
-def _write_command(command: dict) -> None:
-    """原子写用户命令文件（~/.dsh/dsh-pet-command.json），插件轮询执行。
-
-    命令：{"cmd": "interrupt", "ts": <epoch>}
-    """
-    try:
-        COMMAND_FILE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = str(COMMAND_FILE) + ".tmp"
-        Path(tmp).write_text(json.dumps(command), encoding="utf-8")
-        Path(tmp).replace(COMMAND_FILE)
-    except OSError:
-        _log(f"命令写入失败: {COMMAND_FILE}")
+        return True
 
 
 class PetWidget(QWidget):
-    """桌宠窗口：动画播放、拖拽、气泡、托盘菜单。"""
+    """桌宠窗口：动画播放、拖拽、气泡、设置页入口。"""
 
     pet_changed = Signal()
 
-    def __init__(self, pet: Pet | None, config: dict, pets: list[Pet], parent=None):
+    def __init__(
+        self,
+        pet: Pet | PetInfo | None,
+        config: dict,
+        pets: list[PetInfo],
+        parent=None,
+    ):
         super().__init__(parent)
-        self._config = config
-        self._pets = pets
-        self._pet = pet
-        self._state = "idle"
+        self._config = normalize_config(config)
+        self._pets: list[PetInfo] = list(pets)
+        if isinstance(pet, PetInfo) and not isinstance(pet, Pet):
+            try:
+                pet = load_pet(pet)
+            except ValueError as exc:
+                _log(f"加载宠物失败: {exc}", force=True)
+                pet = None
+        self._pet: Pet | None = pet
+        self._specs: dict[str, Any] = {}
+        self._trigger_to_slot: dict[str, str] = {}
+        self._sync_specs()
+
+        self._business_mode = "idle"
+        self._current_slot = "idle"
+        self._playback: ClipPlayback | None = None
+        self._playback_slot: str | None = None
+        self._playback_loop = True
         self._frame_index = 0
-        self._pixmaps: dict[str, list[QPixmap]] = {}
-        self._drag_offset = None
-        self._dragging = False
+        self._once_trigger: str | None = None
+        self._once_fallback_mode: str | None = None
+        self._deferred_once: tuple[str, str, str] | None = None
+        self._drag_visual: str | None = None
+
+        self._press_active = False
+        self._press_global = QPoint()
+        self._drag_offset = QPoint()
+        self._drag_active = False
+        self._drag_was_up = False
+        self._pressed_was_visible = True
         self._last_drag_x = 0.0
         self._last_drag_y = 0.0
         self._dir_intent = 0.0
         self._vert_intent = 0.0
-        self._once_next = None
-        self._base_state = None
-        self._hover_prev_state = None
-        self._drag_was_up = False
         self._business_state = "idle"
-        self._pending_business = None
+
         self._task_text = ""
         self._action_text = ""
         self._action_status = "ok"
@@ -586,32 +551,33 @@ class PetWidget(QWidget):
         self._ai_summary_text = ""
         self._from_business = False
         self._hover_cooldown_until = 0.0
+        self._hover_prev_state = None
+        self._interrupted = False
+        self._completed = False
+        self._completed_timed_out = False
 
         self._bubble = Bubble()
-        self._model = BubbleModel()  # 气泡内容模型（与动画状态机解耦）
+        self._model = BubbleModel()
         self._circle = self._bubble.circle
         self._circle.clicked.connect(self._on_circle_clicked)
         self._bubble.hoverChanged.connect(self._on_bubble_hover)
-        self._completed = False
-        self._interrupted = False  # 用户点击中断圆圈（任务已中断）
-        self._circle_business = StatusCircle.MODE_HIDDEN
-        self._show_status_text = bool(config.get("show_status_text", True))
-        self._show_bubble = bool(config.get("show_bubble", True))
-
-        self._pet_actions: list[tuple[Pet, QAction]] = []
-        self._scale_actions: list[tuple[float, QAction]] = []
-        self._pets_menu: QMenu | None = None  # _build_menu 中创建并持久持有
-        # （避免通过 _menu.actions()[0].menu() 链式取：临时 QAction 包装被 GC 时
-        #   会连带销毁 C++ QMenu 及其子 actions，导致后续 setChecked 崩溃）
+        self._show_status_text = bool(self._config.get("show_status_text", False))
+        self._show_bubble = bool(self._config.get("show_bubble", True))
+        self._command_sender = None
+        self._settings_dialog = None
+        self._connected = False
+        self.last_save_ok = True
+        self._sounds: dict[str, Any] = {}
+        self._sound_class: Any = None
+        self._sound_import_tried = False
 
         self._apply_window_flags()
-        self._build_pixmaps()
+        self._apply_opacity()
         self._resize_to_pet()
 
-        fps = max(1, int(config.get("fps", 10)))
         self._timer = QTimer(self)
-        self._timer.timeout.connect(self._next_frame)
-        self._timer.start(max(30, 1000 // fps))
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self._on_frame_tick)
 
         self._completed_timer = QTimer(self)
         self._completed_timer.setSingleShot(True)
@@ -621,11 +587,12 @@ class PetWidget(QWidget):
         self._waiting_timer.setSingleShot(True)
         self._waiting_timer.timeout.connect(self._on_waiting_timeout)
 
-        self._visible_action = None  # _build_menu 中创建；show/hide 事件同步文案
-        self._menu = self._build_menu()
+        self._visible_action: QAction | None = None
+        self._mute_action: QAction | None = None
+        self._menu = self._build_tray_menu()
 
-        # 初始位置：优先配置文件，否则屏幕右下角
-        pos = (config.get("x"), config.get("y"))
+        # 初始位置：优先配置文件，否则屏幕右下角。
+        pos = (self._config.get("x"), self._config.get("y"))
         if isinstance(pos[0], (int, float)) and isinstance(pos[1], (int, float)):
             self.move(int(pos[0]), int(pos[1]))
         else:
@@ -634,119 +601,249 @@ class PetWidget(QWidget):
                 geo = screen.availableGeometry()
                 self.move(geo.right() - self.width() - 40, geo.bottom() - self.height() - 40)
 
-    # ------------------------------------------------------------- 窗口基础
+        self._start_mode("idle", force=True)
 
-    def _apply_window_flags(self):
+    # ------------------------------------------------------------- small helpers
+
+    @property
+    def config(self) -> dict:
+        return self._config
+
+    @property
+    def pet(self) -> Pet | None:
+        return self._pet
+
+    @property
+    def pets(self) -> list[PetInfo]:
+        return self._pets
+
+    @property
+    def connected(self) -> bool:
+        return self._connected
+
+    def set_command_sender(self, sender) -> None:
+        self._command_sender = sender
+
+    def _save_config(self) -> bool:
+        self._config = normalize_config(self._config)
+        self.last_save_ok = save_config(CONFIG_FILE, self._config)
+        return self.last_save_ok
+
+    def persist_config(self) -> bool:
+        return self._save_config()
+
+    # ------------------------------------------------------------- window base
+
+    def _apply_window_flags(self) -> None:
         flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
         if self._config.get("always_on_top", True):
             flags |= Qt.WindowType.WindowStaysOnTopHint
         self.setWindowFlags(flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
 
-    def _resize_to_pet(self):
-        if self._pet is None:
-            self.resize(192, 208)
-            return
+    def _apply_opacity(self) -> None:
+        self.setWindowOpacity(float(self._config.get("opacity", 1.0)))
+
+    def _resize_to_pet(self) -> None:
         scale = float(self._config.get("scale", 1.0))
+        if self._pet is None:
+            self.resize(max(1, int(192 * scale)), max(1, int(208 * scale)))
+            return
         self.resize(
-            max(1, int(self._pet.cell_w * scale)),
-            max(1, int(self._pet.cell_h * scale)),
+            max(1, int(round(self._pet.cell_w * scale))),
+            max(1, int(round(self._pet.cell_h * scale))),
         )
 
-    def _build_pixmaps(self):
-        self._pixmaps = {}
+    # ------------------------------------------------------------- animation model
+
+    def _frame_counts(self) -> dict[str, int]:
         if self._pet is None:
-            return
-        for state, frames in self._pet.frames.items():
-            if state not in STANDARD_STATES:
-                continue
-            self._pixmaps[state] = [
-                QPixmap.fromImage(pil_to_qimage(frame)) for frame in frames
-            ]
+            return {slot: 0 for slot in STANDARD_STATES}
+        return {slot: len(self._pet.frame_cells.get(slot, ())) for slot in STANDARD_STATES}
 
-    # ------------------------------------------------------------- 动画
+    def _sync_specs(self) -> None:
+        self._specs = resolve_actions(self._config["actions"], self._frame_counts())
+        self._trigger_to_slot = {
+            spec.trigger: slot for slot, spec in self._specs.items()
+        }
 
-    def _next_frame(self):
-        frames = self._pixmaps.get(self._state)
-        if not frames:
+    def _start_mode(self, mode: str, *, force: bool = False) -> None:
+        """Start the persistent animation assigned to a semantic mode."""
+        self._set_mode(mode, force=force)
+
+    def _resolve_slot(self, slot: str) -> str | None:
+        spec = self._specs.get(slot)
+        if spec is not None and spec.frame_count > 0:
+            return slot
+        for fallback in (self._trigger_to_slot.get("idle"), "idle", *STANDARD_STATES):
+            if fallback and self._specs.get(fallback) and self._specs[fallback].frame_count > 0:
+                return fallback
+        return None
+
+    def _schedule_timer(self) -> None:
+        if self._playback is None or self._playback.ended or not self.isVisible():
             return
-        self._frame_index += 1
-        if self._once_next is not None and self._frame_index >= len(frames):
-            # 一次性动画播完：应用暂存的业务事件或回到 once 目标
-            nxt = self._pending_business if self._pending_business is not None else self._once_next
-            self._once_next = None
-            self._pending_business = None
-            if nxt in self._pixmaps:
-                self._state = nxt
-                if nxt in ("idle", "running", "waiting", "review"):
-                    self._business_state = nxt
-                self._frame_index = 0
-                self._update_bubble()
-                self.update()
-                return
-            self._state = "idle"
-            self._business_state = "idle"
-            self._frame_index = 0
-            self._update_bubble()
+        self._timer.start(self._playback.next_delay_ms(time.monotonic()))
+
+    def _start_playback(self, slot: str, *, loop: bool, force: bool = False) -> bool:
+        actual = self._resolve_slot(slot)
+        if actual is None:
+            self._timer.stop()
+            self._playback = None
+            self._playback_slot = None
+            self._current_slot = slot
             self.update()
-            return
-        self._frame_index %= len(frames)
+            return False
+        spec = self._specs[actual]
+        if (
+            not force
+            and self._playback_slot == actual
+            and self._playback_loop == loop
+            and self._playback is not None
+            and not self._playback.ended
+        ):
+            return False
+        duration = None if loop else spec.effective_duration_ms()
+        self._playback_slot = actual
+        self._playback_loop = loop
+        self._current_slot = actual
+        self._frame_index = 0
+        self._playback = ClipPlayback(
+            spec.frame_count, spec.frame_ms, duration, time.monotonic()
+        )
+        self._timer.stop()
+        self._schedule_timer()
         self.update()
+        return True
 
-    def set_state(self, state, detail=""):
-        if state not in self._pixmaps:
+    def _on_frame_tick(self) -> None:
+        playback = self._playback
+        if playback is None or playback.ended:
             return
-        # 一次性动画播放期间，业务事件先暂存
-        if self._once_next is not None:
-            if state not in ("running-left", "running-right", "jumping") and detail != "manual":
-                if state in ("idle", "running", "waiting", "review"):
-                    self._pending_business = state
-                return
-        # 拖拽期间忽略业务状态
-        if self._dragging and state not in ("running-left", "running-right", "jumping"):
+        changed = playback.advance(time.monotonic())
+        if playback.ended:
+            self._finish_playback()
             return
-
-        once_next = None
-        if isinstance(detail, str) and detail.startswith("once:"):
-            once_next = detail[5:]
-            detail = detail[5:]
-
-        if state != self._state or once_next is not None:
-            self._state = state
-            self._once_next = once_next
-            self._frame_index = 0
-            self._update_bubble()
+        if changed:
+            self._frame_index = playback.index
             self.update()
+        self._schedule_timer()
 
-        if once_next is None and not self._dragging and detail != "drag-end":
-            if state in ("idle", "running", "waiting", "review"):
-                self._business_state = state
+    def _finish_playback(self) -> None:
+        fallback = self._once_fallback_mode or self._business_mode or "idle"
+        self._once_trigger = None
+        self._once_fallback_mode = None
+        self._set_mode(fallback, force=True)
+        self._refresh_circle_business()
+        self._update_bubble()
 
-    def apply_business(self, state, detail="", source="activity"):
-        """业务状态入口（来自状态监听器）：更新气泡模型并切换动画状态。
-
-        气泡内容由 BubbleModel 承载（文案 = 最后一条业务事件的语义），
-        动画状态机只负责播帧——两者解耦，互不污染。
-        """
-        if state == "waving" and detail == "once:waiting":
-            self._mark_completed()
+    def _set_mode(self, mode: str, *, force: bool = False) -> None:
+        if mode not in PERSISTENT_TRIGGERS:
+            mode = "idle"
+        previous = self._business_mode
+        had_once = self._once_trigger is not None
+        self._business_mode = mode
+        self._business_state = mode
+        self._deferred_once = None
+        if self._drag_active:
             return
+        self._once_trigger = None
+        self._once_fallback_mode = None
+        slot = self._trigger_to_slot.get(mode, mode)
+        if not force and not had_once and previous == mode and self._playback is not None:
+            if self._playback_loop and not self._playback.ended:
+                return
+        self._start_playback(slot, loop=True, force=True)
+        self._refresh_circle_business()
+
+    def _play_once(self, trigger: str, fallback: str, active_kind: str | None = None) -> None:
+        fallback = fallback if fallback in PERSISTENT_TRIGGERS else "idle"
+        if self._drag_active:
+            self._deferred_once = (trigger, fallback, active_kind or trigger)
+            return
+        self._once_trigger = active_kind or trigger
+        self._once_fallback_mode = fallback
+        self._business_mode = fallback
+        self._business_state = fallback
+        slot = self._trigger_to_slot.get(trigger, trigger)
+        self._start_playback(slot, loop=False, force=True)
+        self._refresh_circle_business()
+
+    def _play_manual_slot(self, slot: str, active_kind: str) -> None:
+        if self._drag_active or slot not in STANDARD_STATES:
+            return
+        self._once_trigger = active_kind
+        self._once_fallback_mode = self._business_mode
+        self._start_playback(slot, loop=False, force=True)
+        self._refresh_circle_business()
+
+    def _set_drag_visual(self, kind: str) -> None:
+        if self._drag_visual == kind and self._playback is not None and not self._playback.ended:
+            return
+        self._drag_visual = kind
+        if kind == "right":
+            slot = self._trigger_to_slot.get("drag_right", "running-right")
+        elif kind == "left":
+            slot = self._trigger_to_slot.get("drag_left", "running-left")
+        else:
+            slot = "jumping"
+        self._start_playback(slot, loop=True, force=True)
+
+    # ------------------------------------------------------------- business events
+
+    def _reset_completion_state(self) -> None:
         self._completed = False
+        self._completed_timers_stop()
+
+    def _completed_timers_stop(self) -> None:
         self._completed_timer.stop()
         self._waiting_timer.stop()
-        if self._once_next is not None:
-            self._once_next = None
-            self._pending_business = None
 
-        # 用户新指令：新一轮任务开始——更新标题、复位中断/完成标记
+    def apply_behavior(self, kind: str, detail: str = "", source: str = "activity") -> None:
+        """Semantic entry used by StateListener's ``behavior_changed`` signal."""
+        if kind.startswith("mode:"):
+            self.apply_business(kind[5:], detail, source)
+            return
+        if kind == "trigger:complete":
+            self._reset_completion_state()
+            self._business_mode = "waiting"
+            self._business_state = "waiting"
+            self._completed = False
+            self._mark_completed()
+            return
+        if kind == "trigger:permission":
+            self._reset_completion_state()
+            self._model.set_authorization(self._action_text or detail or "工具")
+            self._once_trigger = None
+            self._play_once("permission", "waiting", "permission")
+            self._play_sound("permission")
+            self._update_bubble()
+            return
+        if kind == "trigger:error":
+            self._reset_completion_state()
+            self._model.set_error(detail or "发生错误")
+            self._once_trigger = None
+            self._play_once("error", "idle", "error")
+            self._update_bubble()
+
+    def apply_business(self, state, detail="", source="activity"):
+        """Business mode entry (also kept for v0.2 tests/event vocabulary)."""
+        if state == "waving" and detail == "once:waiting":
+            self._business_mode = "waiting"
+            self._business_state = "waiting"
+            self._mark_completed()
+            return
+        self._reset_completion_state()
+        if self._press_active and not self._drag_active:
+            # a press on the pet takes precedence; state still updates in model
+            pass
+
         if source == "user":
             self._interrupted = False
             title = detail[:200] if detail and not detail.startswith("once:") else ""
             self._model.set_user_prompt(title)
             if title:
                 self._task_text = title
-
-        # 按业务事件语义写气泡模型（与动画状态机解耦）
         elif state == "failed":
             self._model.set_error(detail or "发生错误")
         elif state == "running":
@@ -755,27 +852,37 @@ class PetWidget(QWidget):
             elif self._action_text and self._action_text != " ":
                 self._model.set_activity(self._action_text, self._action_status)
             else:
-                # 无动作行时的兜底：保持当前短语（如授权通过后的"继续执行"）
                 self._model.visible = True
         elif state == "review":
             self._model.set_review()
         elif state == "waiting":
             self._model.set_waiting(self._task_text, self._action_text, self._ai_summary_text)
-        elif state == "jumping" and self._from_business:
-            self._model.set_authorization(self._action_text or "工具")
+        elif state == "jumping":
+            self._model.set_authorization(self._action_text or detail or "工具")
 
         self._from_business = True
-        self.set_state(state, detail)
+        try:
+            if state == "idle":
+                self._set_mode("idle")
+            elif state == "running":
+                self._set_mode("running")
+            elif state == "review":
+                self._set_mode("review")
+            elif state == "waiting":
+                self._set_mode("waiting")
+            elif state == "jumping":
+                self._play_once("permission", "waiting", "permission")
+                self._model.set_authorization(self._action_text or detail or "工具")
+                self._play_sound("permission")
+            elif state == "failed":
+                self._play_once("error", "idle", "error")
+            elif state == "waving":
+                self._play_once("complete", "waiting", "complete")
+        finally:
+            self._from_business = False
         self._update_bubble()
-        self._from_business = False
 
     def set_task_title(self, title: str):
-        """会话标题更新（插件 SessionTitle 事件）：只改标题，不动其他气泡内容。
-
-        新任务开始时 UserPromptSubmit 携带的标题可能还是上一个任务的
-        （插件侧 sessionTitle 尚未刷新）；标题就绪后插件主动推送本事件，
-        保证气泡第一行黑体与实际任务一致。
-        """
         title = (title or "").strip()[:200]
         if title and title != self._task_text:
             self._task_text = title
@@ -783,125 +890,119 @@ class PetWidget(QWidget):
             if self._show_bubble:
                 self._update_bubble()
 
-    # ------------------------------------------------------------- 气泡
+    # ------------------------------------------------------------- bubble
 
     def _update_bubble(self):
-        """纯渲染：把 BubbleModel 的内容机械地画到 Bubble 组件上。
-
-        文案/短语/颜色/显隐都来自模型（业务事件写入），不再从动画
-        状态 _state 派生——动画状态机与气泡内容完全解耦。
-        """
         self._refresh_circle_business()
         if not self._show_bubble:
             self._bubble.hide()
-            self._circle.set_mode(StatusCircle.MODE_HIDDEN)
             return
-        if self._dragging:
+        if self._drag_active:
             self._bubble.hide()
             return
-
-        m = self._model
-        if not m.visible:
+        model = self._model
+        if not model.visible:
             self._bubble.hide()
             return
-        # 完成展示：标题（回退"任务完成"）+ 短语"任务完成" + AI 总结（灰）
-        title = m.title or ("任务完成" if m.completed else "正在执行任务")
-        self._bubble.set_content(title, m.phrase, m.body, m.status, body_color=m.body_color)
+        title = model.title or ("任务完成" if model.completed else "正在执行任务")
+        self._bubble.set_content(
+            title, model.phrase, model.body, model.status, body_color=model.body_color
+        )
         self._bubble.show()
         self._sync_bubble_pos()
 
     def set_action(self, text=" ", status="ok", kind="action"):
-        """更新气泡第二行（来自状态监听器）。
-
-        kind=action：动作行（工具进度等），不锁定；
-        kind=summary：AI 总结行，出现后锁定显示（原版语义），
-        新指令（空动作行或"收到指令"）时解锁。
-        """
         _log(f"动作行: text={text[:30]!r} status={status} kind={kind}")
         self._action_text = text
-        if status in ("ok", "warn", "error"):
-            self._action_status = status
-        else:
-            self._action_status = "ok"
+        self._action_status = status if status in ("ok", "warn", "error") else "ok"
         if kind == "summary":
             if text:
                 self._has_ai_summary = True
                 self._ai_summary_text = text
                 self._model.set_summary(text)
-        else:  # action 行
-            if text == " " or text == "收到指令":
-                # 新指令：重置 AI 总结锁定
+        else:
+            if text in (" ", "") or text == "收到指令":
                 self._has_ai_summary = False
                 self._ai_summary_text = ""
                 self._model.body = ""
                 self._model.body_color = None
+            elif text.startswith("等待授权"):
+                tool = text.split("：", 1)[-1] if "：" in text else "工具"
+                self._model.set_authorization(tool)
             elif self._model.visible and not self._model.completed:
-                # 普通动作行：刷新短语与第二行（不打断完成展示）
                 self._model.set_activity(text, self._action_status)
         if self._show_bubble:
             self._update_bubble()
 
     def _mark_completed(self):
+        if self._completed:
+            return
         _log("完成展示触发（对勾圆圈 + 完成气泡，10 秒）")
         self._completed = True
+        self._completed_timed_out = False
         self._model.set_done(self._ai_summary_text)
         self._completed_timer.start(10000)
         self._waiting_timer.start(20000)
+        self._play_once("complete", "waiting", "complete")
+        self._play_sound("complete")
         self._update_bubble()
 
     def _on_completed_timeout(self):
         self._completed = False
-        # 完成展示结束：彻底隐藏气泡与圆圈——此后不应再有任何气泡
-        # （waving 动画已跳回 waiting 态，若不隐藏会弹出"等待你的输入"残留）
+        self._completed_timed_out = True
         self._model.clear_completed()
         self._bubble.hide()
         self._circle.set_mode(StatusCircle.MODE_HIDDEN)
 
     def _on_waiting_timeout(self):
-        if self._business_state == "waiting":
-            self.set_state("idle", "manual")
+        if self._business_mode == "waiting" and not self._drag_active:
+            self._set_mode("idle", force=True)
+            self.update()
 
     def _on_circle_clicked(self):
         if self._completed:
             self._close_completed()
             return
-        # 任务进行中点击中断圆圈：写命令文件，插件轮询执行（中断当前回合）
         if self._circle.mode() == StatusCircle.MODE_INTERRUPT:
             self._interrupted = True
             self._model.set_interrupted()
-            _write_command({"cmd": "interrupt", "ts": time.time()})
+            if self._command_sender is not None:
+                try:
+                    self._command_sender("interrupt")
+                except Exception as exc:
+                    _log(f"发送中断命令失败: {exc}", force=True)
             _log("请求中断任务")
         self._update_bubble()
 
     def _on_bubble_hover(self, hovered: bool):
-        # 鼠标进出气泡：刷新圆圈显隐（中断按钮 hover 可见）
         self._refresh_circle_business()
 
     def _close_completed(self):
         self._completed = False
         self._completed_timer.stop()
         self._model.clear_completed()
-        if self._once_next is not None:
-            self._once_next = None
-            self._pending_business = None
-            base = self._business_state or "waiting"
-            if base in self._pixmaps:
-                self._state = base
-                self._frame_index = 0
         self._bubble.hide()
         self._circle.set_mode(StatusCircle.MODE_HIDDEN)
+        if self._once_trigger == "complete":
+            self._once_trigger = None
+            self._once_fallback_mode = None
+            self._set_mode(self._business_mode or "waiting", force=True)
 
     def _refresh_circle_business(self):
         if self._completed:
-            self._circle_business = StatusCircle.MODE_DONE
-        elif self._state == "failed":
-            self._circle_business = StatusCircle.MODE_ERROR
-        elif self._state in ("running", "review") and self._bubble._hovered and not self._interrupted:
-            # 任务进行中 + 鼠标悬停气泡：显示中断圆圈（默认隐藏；已中断则不再显示）
-            self._circle_business = StatusCircle.MODE_INTERRUPT
+            mode = StatusCircle.MODE_DONE
+        elif self._once_trigger == "error":
+            mode = StatusCircle.MODE_ERROR
+        elif (
+            self._business_mode in ("running", "review")
+            and self._bubble._hovered
+            and not self._interrupted
+            and not self._drag_active
+        ):
+            mode = StatusCircle.MODE_INTERRUPT
         else:
-            self._circle_business = StatusCircle.MODE_HIDDEN
-        self._circle.set_mode(self._circle_business)
+            mode = StatusCircle.MODE_HIDDEN
+        self._circle.set_mode(mode)
 
     def _sync_bubble_pos(self):
         visual_w = self._bubble.width() - 2 * BUBBLE_SHADOW_M
@@ -918,191 +1019,349 @@ class PetWidget(QWidget):
         super().showEvent(event)
         if self._visible_action is not None:
             self._visible_action.setText("隐藏桌宠")
-            self._visible_action.setChecked(False)
+        self._schedule_timer()
 
     def hideEvent(self, event):
+        self._timer.stop()
         super().hideEvent(event)
         self._bubble.hide()
         if self._visible_action is not None:
             self._visible_action.setText("显示桌宠")
-            self._visible_action.setChecked(True)
+        self._sync_settings_visibility_button()
 
-    def switch_pet(self, pet: Pet):
+    # ------------------------------------------------------------- settings/config
+
+    def switch_pet(self, info: PetInfo) -> bool:
+        if not isinstance(info, PetInfo):
+            return False
+        try:
+            pet = load_pet(info)
+        except ValueError as exc:
+            _log(f"切换宠物失败: {exc}", force=True)
+            return False
         self._pet = pet
-        self._build_pixmaps()
-        self._state = "idle"
-        self._frame_index = 0
         self._config["pet"] = pet.name
+        self._sync_specs()
         self._resize_to_pet()
-        self.refresh_checks()
-        save_config(CONFIG_FILE, self._config)
+        self._sync_specs()
+        self._start_mode("idle", force=True)
+        self._reset_completion_state()
+        self._model.clear_completed()
+        self._bubble.hide()
+        self._sync_tray_checks()
         self.pet_changed.emit()
+        self._save_config()
         self.update()
+        return True
 
-    def set_scale(self, scale: float):
+    def set_scale(self, scale: float, persist: bool = True) -> bool:
         self._config["scale"] = scale
+        self._config = normalize_config(self._config)
         self._resize_to_pet()
-        self.refresh_checks()
-        save_config(CONFIG_FILE, self._config)
         self.update()
+        if persist:
+            return self._save_config()
+        return True
 
-    def set_always_on_top(self, enabled: bool):
+    def set_opacity(self, opacity: float, persist: bool = True) -> bool:
+        self._config["opacity"] = opacity
+        self._config = normalize_config(self._config)
+        self._apply_opacity()
+        if persist:
+            return self._save_config()
+        return True
+
+    def set_always_on_top(self, enabled: bool) -> bool:
+        enabled = bool(enabled)
+        was_visible = self.isVisible()
         self._config["always_on_top"] = enabled
-        save_config(CONFIG_FILE, self._config)
-        self.hide()
+        self._config = normalize_config(self._config)
+        if was_visible:
+            self.hide()
         self._apply_window_flags()
-        self.show()
+        if was_visible:
+            self.show()
+        else:
+            self._sync_settings_visibility_button()
+        return self._save_config()
 
-    def set_show_status_text(self, enabled: bool):
-        self._show_status_text = enabled
-        self._config["show_status_text"] = enabled
-        save_config(CONFIG_FILE, self._config)
+    def set_auto_edge(self, enabled: bool, persist: bool = True) -> bool:
+        enabled = bool(enabled)
+        self._config["auto_edge"] = enabled
+        self._config = normalize_config(self._config)
+        if enabled:
+            self.snap_to_edge()
+            self._config["x"] = self.x()
+            self._config["y"] = self.y()
+        if persist:
+            return self._save_config()
+        return True
+
+    def _sync_settings_visibility_button(self) -> None:
+        dialog = self._settings_dialog
+        if dialog is not None and dialog.isVisible():
+            try:
+                dialog.visibility_button.setText("隐藏桌宠" if self.isVisible() else "显示桌宠")
+            except RuntimeError:
+                self._settings_dialog = None
+
+    def set_show_status_text(self, enabled: bool) -> bool:
+        self._show_status_text = bool(enabled)
+        self._config["show_status_text"] = self._show_status_text
+        self._config = normalize_config(self._config)
         self.update()
+        return self._save_config()
 
-    def set_show_bubble(self, enabled: bool):
-        self._show_bubble = enabled
-        self._config["show_bubble"] = enabled
-        save_config(CONFIG_FILE, self._config)
+    def set_show_bubble(self, enabled: bool) -> bool:
+        self._show_bubble = bool(enabled)
+        self._config["show_bubble"] = self._show_bubble
+        self._config = normalize_config(self._config)
         self._update_bubble()
+        return self._save_config()
+
+    def set_muted(self, muted: bool) -> bool:
+        self._config["muted"] = bool(muted)
+        self._config = normalize_config(self._config)
+        self._sync_tray_checks()
+        return self._save_config()
+
+    def apply_setting(self, key: str, value: Any) -> bool:
+        """Apply a normalised general setting and persist it immediately."""
+        if key == "always_on_top":
+            return self.set_always_on_top(value)
+        elif key == "auto_edge":
+            return self.set_auto_edge(value)
+        elif key == "show_bubble":
+            return self.set_show_bubble(value)
+        elif key == "show_status_text":
+            return self.set_show_status_text(value)
+        elif key == "muted":
+            return self.set_muted(value)
+        elif key in ("click_action", "hover_action"):
+            candidate = dict(self._config)
+            candidate[key] = value
+            self._config = normalize_config(candidate)
+            return self._save_config()
+        elif key == "opacity":
+            return self.set_opacity(value)
+        elif key == "scale":
+            return self.set_scale(value)
+        return False
+
+    def save_action_settings(self, actions: dict) -> bool:
+        previous = self._config
+        candidate = normalize_config({**self._config, "actions": actions})
+        self._config = candidate
+        if not save_config(CONFIG_FILE, candidate):
+            self._config = previous
+            return False
+        self._sync_specs()
+        self._restart_current_visual()
+        self._sync_tray_checks()
+        return True
+
+    def _restart_current_visual(self) -> None:
+        if self._drag_active:
+            current = self._drag_visual
+            self._drag_visual = None
+            self._set_drag_visual(current or "jump")
+            return
+        if self._once_trigger in ONESHOT_TRIGGERS:
+            trigger = self._once_trigger
+            self._play_once(
+                trigger, self._once_fallback_mode or self._business_mode, trigger
+            )
+            return
+        if self._once_trigger in ("hover", "manual"):
+            kind = self._once_trigger
+            self._play_manual_slot(self._playback_slot or "idle", kind)
+            return
+        self._set_mode(self._business_mode, force=True)
+
+    def restore_defaults(self) -> bool:
+        """Restore original defaults, keeping the selected pet and position."""
+        current_pet_name = self._pet.name if self._pet is not None else self._config.get("pet")
+        position = (self._config.get("x"), self._config.get("y"))
+        fresh = default_config()
+        fresh["pet"] = current_pet_name
+        fresh["x"], fresh["y"] = position
+        self._config = normalize_config(fresh)
+        self._show_status_text = bool(self._config["show_status_text"])
+        self._show_bubble = bool(self._config["show_bubble"])
+        self._sync_specs()
+        was_visible = self.isVisible()
+        if was_visible:
+            self.hide()
+        self._apply_window_flags()
+        self._apply_opacity()
+        self._resize_to_pet()
+        if was_visible:
+            self.show()
+        self._completed = False
+        self._completed_timers_stop()
+        self._interrupted = False
+        self._model.clear_completed()
+        self._bubble.hide()
+        self._start_mode("idle", force=True)
+        self._sync_tray_checks()
+        self.update()
+        return self._save_config()
+
+    # ------------------------------------------------------------- visibility/tray
 
     def set_visible(self, visible: bool):
-        """Web 开关按钮/托盘：显示或隐藏桌宠窗口（不改变动画状态）。"""
         if visible:
             self.show()
         else:
             self.hide()
             self._bubble.hide()
 
-    # ------------------------------------------------------------- 托盘菜单
+    def toggle_visible(self) -> None:
+        self.set_visible(not self.isVisible())
 
     def current_icon(self) -> QIcon:
-        frames = self._pixmaps.get("idle")
-        if not frames:
+        if self._pet is None:
             return QIcon()
-        return QIcon(frames[0])
+        cells = self._pet.frame_cells.get("idle")
+        if not cells:
+            return QIcon()
+        row, col = cells[0]
+        image = self._pet.image.copy(
+            QRect(col * self._pet.cell_w, row * self._pet.cell_h, self._pet.cell_w, self._pet.cell_h)
+        )
+        return QIcon(QPixmap.fromImage(image))
 
-    def _enforce_pet_check(self, pet, toggled):
-        """勾选状态强制与实际宠物一致：菜单点击产生的 toggle 会被纠正。
-
-        switch_pet 里的 refresh_checks 已恢复勾选；此处兜底处理
-        "点击当前项 → toggle 掉勾"的信号时序竞争。
-        """
-        expected = self._pet is not None and pet.name == self._pet.name
-        if toggled != expected:
-            QTimer.singleShot(0, self.refresh_checks)
-
-    def _build_pets_menu(self, pets_menu: QMenu):
-        """构建（或重建）宠物子菜单：宠物列表 + 刷新入口。"""
-        pets_menu.clear()
-        self._pet_actions.clear()
-        if self._pets:
-            for pet in self._pets:
-                action = pets_menu.addAction(pet.display_name)
-                action.setCheckable(True)
-                action.setChecked(self._pet is not None and pet.name == self._pet.name)
-                self._pet_actions.append((pet, action))
-                action.triggered.connect(lambda checked=False, p=pet: self.switch_pet(p))
-                # 菜单点击会自动 toggle 勾选；强制勾选与实际宠物一致
-                # （防止"点一下勾出现、再点勾消失"与真实状态脱节）
-                action.toggled.connect(lambda checked, p=pet: self._enforce_pet_check(p, checked))
-        else:
-            action = pets_menu.addAction("（未找到宠物包）")
-            action.setEnabled(False)
-        pets_menu.addSeparator()
-        refresh_action = pets_menu.addAction("刷新宠物列表")
-        refresh_action.triggered.connect(self._refresh_pets)
-
-    def _refresh_pets(self):
-        """重新扫描宠物包并重建宠物子菜单（无需重启桌宠）。"""
+    def refresh_pets(self) -> None:
         pets = scan_pets([APP_PETS_ROOT])
         self._pets = pets
-        if self._pet is not None and not any(p.name == self._pet.name for p in pets):
-            # 当前宠物已被移除：回退到第一个可用宠物
-            self._pet = pets[0] if pets else None
-            if self._pet is not None:
-                self._config["pet"] = self._pet.name
-                save_config(CONFIG_FILE, self._config)
-            self._build_pixmaps()
-            self._state = "idle"
-            self._frame_index = 0
-            self._resize_to_pet()
-            self.pet_changed.emit()
-            self.update()
-        if self._pets_menu is not None:
-            self._build_pets_menu(self._pets_menu)
-        self.refresh_checks()
+        current_name = self._pet.name if self._pet is not None else None
+        if current_name is None or not any(info.name == current_name for info in pets):
+            if pets:
+                self.switch_pet(pets[0])
+            else:
+                self._pet = None
+                self._config["pet"] = None
+                self._sync_specs()
+                self._resize_to_pet()
+                self._start_mode("idle", force=True)
+                self._reset_completion_state()
+                self._model.clear_completed()
+                self._bubble.hide()
+                self._save_config()
+                self.update()
+        self.pet_changed.emit()
 
-    def _build_menu(self) -> QMenu:
+    def import_pet_from(self, folder) -> tuple[bool, str]:
+        """Validate and copy a pet folder into pets/, then switch to it."""
+        source = Path(folder)
+        try:
+            info = inspect_pet(source)
+        except (ValueError, OSError) as exc:
+            return False, f"不是有效的桌宠包：{exc}"
+        destination = Path(APP_PETS_ROOT) / "pets" / source.name
+        if destination.exists():
+            return False, f"pets/ 中已存在同名文件夹「{source.name}」，请先改名或移除后再导入。"
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            shutil.copytree(source, destination)
+            # Verify the copied package before exposing it in the chooser.
+            copied = inspect_pet(destination)
+        except (OSError, ValueError) as exc:
+            shutil.rmtree(destination, ignore_errors=True)
+            return False, f"导入失败：{exc}"
+        self.refresh_pets()
+        chosen = next((pet for pet in self._pets if pet.path == destination), None)
+        if chosen is None:
+            chosen = next((pet for pet in self._pets if pet.name == copied.name), None)
+        if chosen is not None:
+            self.switch_pet(chosen)
+        note = f"已导入「{copied.display_name or copied.name}」。"
+        if not self.last_save_ok:
+            note += " 但配置写入失败，仅本次运行生效。"
+        return True, note
+
+    def _build_tray_menu(self) -> QMenu:
         menu = QMenu(self)
-
-        pets_menu = menu.addMenu("宠物")
-        self._pets_menu = pets_menu  # 持久持有，防止链式取用时的 GC 销毁
-        self._build_pets_menu(pets_menu)
-
-        scale_menu = menu.addMenu("大小")
-        for scale in (0.5, 0.75, 1.0, 1.5, 2.0):
-            action = scale_menu.addAction(f"{scale:.2g}x")
-            action.setCheckable(True)
-            action.setChecked(abs(float(self._config.get("scale", 1.0)) - scale) < 0.01)
-            self._scale_actions.append((scale, action))
-            action.triggered.connect(lambda checked=False, s=scale: self.set_scale(s))
-
-        top_action = menu.addAction("窗口置顶")
-        top_action.setCheckable(True)
-        top_action.setChecked(bool(self._config.get("always_on_top", True)))
-        top_action.triggered.connect(self.set_always_on_top)
-
-        text_action = menu.addAction("显示状态文字")
-        text_action.setCheckable(True)
-        text_action.setChecked(self._show_status_text)
-        text_action.triggered.connect(self.set_show_status_text)
-
-        bubble_action = menu.addAction("显示气泡框")
-        bubble_action.setCheckable(True)
-        bubble_action.setChecked(self._show_bubble)
-        bubble_action.triggered.connect(self.set_show_bubble)
-
+        settings_action = menu.addAction("打开设置…")
+        settings_action.triggered.connect(lambda: self.open_settings())
         self._visible_action = menu.addAction("隐藏桌宠")
-        self._visible_action.triggered.connect(lambda: self.set_visible(not self.isVisible()))
-        self._visible_action.setCheckable(True)
-
+        self._visible_action.triggered.connect(self.toggle_visible)
+        self._mute_action = menu.addAction("静音")
+        self._mute_action.setCheckable(True)
+        self._mute_action.setChecked(bool(self._config.get("muted", True)))
+        self._mute_action.triggered.connect(lambda checked: self.set_muted(checked))
         menu.addSeparator()
-        menu.addAction("退出", QApplication.quit)
+        quit_action = menu.addAction("退出")
+        quit_action.triggered.connect(self.quit_app)
         return menu
 
-    def refresh_checks(self):
-        for pet, action in self._pet_actions:
-            action.setChecked(self._pet is not None and pet.name == self._pet.name)
-        current_scale = float(self._config.get("scale", 1.0))
-        for scale, action in self._scale_actions:
-            action.setChecked(abs(current_scale - scale) < 0.01)
+    def _sync_tray_checks(self) -> None:
+        if self._mute_action is not None:
+            self._mute_action.setChecked(bool(self._config.get("muted", True)))
+        if self._visible_action is not None:
+            self._visible_action.setText("隐藏桌宠" if self.isVisible() else "显示桌宠")
+
+    def open_settings(self, global_pos=None) -> None:
+        if self._settings_dialog is None:
+            from pet_settings import PetSettingsDialog
+
+            self._settings_dialog = PetSettingsDialog(self, parent=self)
+        self._settings_dialog.set_connection(self._connected)
+        self._settings_dialog.open_at(global_pos)
+
+    def on_connection_changed(self, connected: bool) -> None:
+        self._connected = bool(connected)
+        dialog = self._settings_dialog
+        if dialog is not None:
+            try:
+                dialog.set_connection(connected)
+            except RuntimeError:
+                self._settings_dialog = None
 
     def contextMenuEvent(self, event):
-        self._menu.exec(event.globalPos())
+        self.open_settings(event.globalPos())
+        event.accept()
 
-    # ------------------------------------------------------------- 交互
+    # ------------------------------------------------------------- interaction
+
+    def _start_drag(self):
+        self._drag_active = True
+        self._drag_was_up = False
+        self._drag_visual = None
+        self._dir_intent = 0.0
+        self._vert_intent = 0.0
+        self._once_trigger = None
+        self._once_fallback_mode = None
+        self._deferred_once = None
+        self._bubble.hide()
+        self._set_drag_visual("jump")
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
-            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            gp = event.globalPosition().toPoint()
+            self._press_active = True
+            self._drag_active = False
+            self._press_global = gp
+            self._drag_offset = gp - self.frameGeometry().topLeft()
             self._last_drag_x = event.globalPosition().x()
             self._last_drag_y = event.globalPosition().y()
             self._dir_intent = 0.0
             self._vert_intent = 0.0
-            self._dragging = True
-            if self._pending_business is not None:
-                self._business_state = self._pending_business
-                self._pending_business = None
-            self._base_state = self._business_state
             self._drag_was_up = False
-            self._bubble.hide()
-            self.set_state("jumping")
+            self._drag_visual = None
             event.accept()
+            return
+        super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
-        if self._drag_offset is None or not (event.buttons() & Qt.MouseButton.LeftButton):
+        if not self._press_active or not (event.buttons() & Qt.MouseButton.LeftButton):
             return
-        self.move(event.globalPosition().toPoint() - self._drag_offset)
+        gp = event.globalPosition().toPoint()
+        if not self._drag_active:
+            if (gp - self._press_global).manhattanLength() < 4:
+                return
+            self._start_drag()
+        self.move(gp - self._drag_offset)
         x = event.globalPosition().x()
         y = event.globalPosition().y()
         dx = x - self._last_drag_x
@@ -1114,82 +1373,220 @@ class PetWidget(QWidget):
         self._vert_intent = max(-12.0, min(12.0, self._vert_intent + dy))
 
         if self._vert_intent <= -5 and abs(self._vert_intent) >= abs(self._dir_intent):
-            self.set_state("jumping")
+            self._set_drag_visual("jump")
             self._drag_was_up = True
             self._vert_intent = 0.0
             self._dir_intent = 0.0
-        elif self._state == "running-left" and self._dir_intent >= 3:
-            self.set_state("running-right")
+        elif self._drag_visual == "left" and self._dir_intent >= 3:
+            self._set_drag_visual("right")
             self._drag_was_up = False
             self._dir_intent = 0.0
-        elif self._state == "running-right" and self._dir_intent <= -3:
-            self.set_state("running-left")
+        elif self._drag_visual == "right" and self._dir_intent <= -3:
+            self._set_drag_visual("left")
             self._drag_was_up = False
             self._dir_intent = 0.0
-        elif self._state not in ("running-left", "running-right"):
+        elif self._drag_visual == "jump":
             if self._dir_intent >= 10:
-                self.set_state("running-right")
+                self._set_drag_visual("right")
                 self._drag_was_up = False
                 self._dir_intent = 0.0
             elif self._dir_intent <= -10:
-                self.set_state("running-left")
+                self._set_drag_visual("left")
+                self._drag_was_up = False
+                self._dir_intent = 0.0
+        else:
+            if self._dir_intent >= 10:
+                self._set_drag_visual("right")
+                self._drag_was_up = False
+                self._dir_intent = 0.0
+            elif self._dir_intent <= -10:
+                self._set_drag_visual("left")
                 self._drag_was_up = False
                 self._dir_intent = 0.0
         event.accept()
 
     def mouseReleaseEvent(self, event):
-        if event.button() != Qt.MouseButton.LeftButton or self._drag_offset is None:
+        if event.button() != Qt.MouseButton.LeftButton or not self._press_active:
             return
-        self._drag_offset = None
-        self._dragging = False
-        base = self._base_state or "idle"
-        if self._drag_was_up:
-            self.set_state("jumping", "once:" + base)
-        else:
-            self.set_state(base, "drag-end")
-        self._base_state = None
+        self._press_active = False
+        if not self._drag_active:
+            event.accept()
+            self._perform_click_action()
+            return
+        self._drag_active = False
+        self._drag_visual = None
         self._config["x"] = self.x()
         self._config["y"] = self.y()
-        save_config(CONFIG_FILE, self._config)
+        if self._config.get("auto_edge", False):
+            self.snap_to_edge()
+            self._config["x"] = self.x()
+            self._config["y"] = self.y()
+        self._save_config()
+
+        deferred = self._deferred_once
+        self._deferred_once = None
+        if deferred is not None:
+            trigger, fallback, active_kind = deferred
+            self._business_mode = fallback
+            if trigger in ("complete", "permission", "error"):
+                self._play_once(trigger, fallback, active_kind)
+            else:
+                self._play_manual_slot(trigger, active_kind)
+        elif self._drag_was_up:
+            jump = "jumping"
+            self._play_manual_slot(jump, "manual")
+        else:
+            self._set_mode(self._business_mode, force=True)
+        self._update_bubble()
         event.accept()
 
+    def _perform_click_action(self) -> None:
+        action = self._config.get("click_action", "none")
+        if action == "none":
+            return
+        if action == "open_settings":
+            self.open_settings()
+            return
+        if action == "random":
+            available = [slot for slot in STANDARD_STATES if self._specs[slot].frame_count > 0]
+            if not available:
+                return
+            action = random.choice(available)
+        if action in STANDARD_STATES:
+            self._play_manual_slot(action, "manual")
+
     def enterEvent(self, event):
-        if not self._dragging:
+        if not self._drag_active and not self._press_active and self._once_trigger is None:
             now = time.monotonic()
-            if now >= self._hover_cooldown_until:
+            hover_action = self._config.get("hover_action", "waving")
+            if hover_action in STANDARD_STATES and now >= self._hover_cooldown_until:
                 self._hover_cooldown_until = now + 2.0
-                self._hover_prev_state = self._business_state
-                self.set_state("waving", "once:" + (self._hover_prev_state or "idle"))
+                self._hover_prev_state = self._business_mode
+                self._play_manual_slot(hover_action, "hover")
         super().enterEvent(event)
+
+    def snap_to_edge(self) -> None:
+        """Dock to the nearest left/right edge of the current screen."""
+        screen = QApplication.screenAt(self.frameGeometry().center())
+        if screen is None:
+            screen = QApplication.primaryScreen()
+        if screen is None:
+            return
+        area = screen.availableGeometry()
+        left_d = abs(self.x() - area.left())
+        right_d = abs(area.right() - (self.x() + self.width()))
+        if left_d <= right_d:
+            target_x = area.left() + EDGE_MARGIN
+        else:
+            target_x = area.right() - self.width() - EDGE_MARGIN + 1
+        target_y = max(area.top(), min(self.y(), area.bottom() - self.height() + 1))
+        self.move(int(target_x), int(target_y))
+
+    # ------------------------------------------------------------- sound
+
+    def _play_sound(self, kind: str) -> None:
+        if bool(self._config.get("muted", True)):
+            return
+        if not self._sound_import_tried:
+            self._sound_import_tried = True
+            try:
+                from PySide6.QtMultimedia import QSoundEffect
+
+                self._sound_class = QSoundEffect
+            except Exception:
+                self._sound_class = None
+        sound_class = self._sound_class
+        if sound_class is None:
+            return
+        effect = self._sounds.get(kind)
+        if effect is None:
+            filename = {"complete": "complete.wav", "permission": "permission.wav"}.get(kind)
+            if not filename:
+                return
+            path = APP_DIR / "assets" / filename
+            if not path.is_file():
+                return
+            try:
+                effect = sound_class(self)
+                effect.setSource(QUrl.fromLocalFile(str(path)))
+                effect.setVolume(0.35)
+                self._sounds[kind] = effect
+            except Exception:
+                return
+        try:
+            effect.play()
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------- painting/lifecycle
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        frames = self._pixmaps.get(self._state)
-        if frames:
-            frame = frames[self._frame_index % len(frames)]
-            painter.drawPixmap(self.rect(), frame)
+        slot = self._playback_slot or self._current_slot
+        cells = self._pet.frame_cells.get(slot) if self._pet is not None else None
+        if self._pet is not None and cells and self._pet.image is not None:
+            row, col = cells[self._frame_index % len(cells)]
+            source = QRect(
+                col * self._pet.cell_w,
+                row * self._pet.cell_h,
+                self._pet.cell_w,
+                self._pet.cell_h,
+            )
+            painter.drawImage(QRectF(self.rect()), self._pet.image, QRectF(source))
         elif self._pet is None:
             painter.fillRect(self.rect(), QColor(30, 30, 30, 180))
             painter.setPen(QColor(255, 255, 255, 230))
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "未找到宠物包")
 
-        if self._show_status_text and frames:
+        if self._show_status_text:
+            spec = self._specs.get(slot)
+            label = spec.name if spec is not None else slot
             painter.setPen(QPen(QColor(255, 255, 255, 220)))
-            painter.drawText(2, self.height() - 1, self._state)
+            painter.drawText(2, self.height() - 1, label)
             painter.setPen(QPen(QColor(138, 143, 152, 255)))
-            painter.drawText(1, self.height() - 2, self._state)
+            painter.drawText(1, self.height() - 2, label)
         painter.end()
 
     def closeEvent(self, event):
         self._config["x"] = self.x()
         self._config["y"] = self.y()
-        save_config(CONFIG_FILE, self._config)
+        self._save_config()
+        if self._settings_dialog is not None:
+            try:
+                self._settings_dialog.force_close()
+            except RuntimeError:
+                pass
         self._bubble.close()
         super().closeEvent(event)
 
+    def _quit_now(self) -> None:
+        self._config["x"] = self.x()
+        self._config["y"] = self.y()
+        self._save_config()
+        if self._settings_dialog is not None:
+            try:
+                self._settings_dialog.force_close()
+            except RuntimeError:
+                self._settings_dialog = None
+        self._bubble.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
-def pick_pet(pets: list[Pet], requested: str | None) -> Pet | None:
+    def quit_app(self) -> None:
+        dialog = self._settings_dialog
+        if dialog is not None:
+            try:
+                if dialog.request_quit():
+                    self._quit_now()
+                return
+            except RuntimeError:
+                self._settings_dialog = None
+        self._quit_now()
+
+
+def pick_pet(pets: list[PetInfo], requested: str | None) -> PetInfo | None:
     if requested:
         wanted = requested.strip().lower()
         for pet in pets:
@@ -1199,18 +1596,10 @@ def pick_pet(pets: list[Pet], requested: str | None) -> Pet | None:
                 or pet.display_name.lower() == wanted
             ):
                 return pet
-    if pets:
-        return pets[0]
-    return None
+    return pets[0] if pets else None
 
 
-def apply_visibility_cmd(widget: "PetWidget", cmd: str) -> None:
-    """把 visibility_changed 信号（"show"/"hide" 字符串）转为窗口显隐。
-
-    注意：set_visible 接受 bool，若直接把信号连到 set_visible，"hide"
-    （truthy 字符串）会被当成显示——这是"关闭无效"的经典错误，
-    必须在连接处转换。
-    """
+def apply_visibility_cmd(widget: PetWidget, cmd: str) -> None:
     widget.set_visible(cmd == "show")
 
 
@@ -1218,11 +1607,7 @@ SHARED_MEM_KEY = "dsh-pet-singleton"
 
 
 def _acquire_singleton() -> QSharedMemory | None:
-    """单实例锁：防止双开（第二个实例 UDP 绑定失败会收不到任何事件）。
-
-    返回持有锁的 QSharedMemory（进程退出自动释放）；已有实例时返回 None。
-    崩溃残留（无活进程的共享段）会被清理后重试，避免"再也起不来"。
-    """
+    """Single-instance guard (prevents two pet processes competing for the port)."""
     shared = QSharedMemory(SHARED_MEM_KEY)
     if shared.create(1):
         return shared
@@ -1233,65 +1618,78 @@ def _acquire_singleton() -> QSharedMemory | None:
     return None
 
 
-def main() -> int:
-    # 单实例锁：已有桌宠运行时直接退出（双开会抢 UDP 端口，
-    # 第二个实例收不到任何事件，表现为"按钮没用"）。
-    singleton = _acquire_singleton()
-    if singleton is None:
-        _log("已有桌宠实例在运行，本次启动退出（防双开）")
-        return 0
-
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="DSH 桌宠")
     parser.add_argument("--pet", default=None, help="宠物包名（pets 目录下的文件夹名）")
     parser.add_argument("--scale", type=float, default=None, help="显示缩放倍率")
-    parser.add_argument("--port", type=int, default=None, help="本地 UDP 端口")
+    parser.add_argument("--opacity", type=float, default=None, help="窗口不透明度 0.3–1.0")
+    parser.add_argument("--port", type=int, default=None, help="本地 TCP 端口")
     parser.add_argument("--config", type=Path, default=CONFIG_FILE, help="配置文件路径")
     parser.add_argument("--no-tray", action="store_true", help="不创建系统托盘图标")
-    args = parser.parse_args()
+    parser.add_argument("--debug", action="store_true", help="启用事件日志（默认关闭）")
+    args = parser.parse_args(argv)
 
+    singleton = _acquire_singleton()
+    if singleton is None:
+        _log("已有桌宠实例在运行，本次启动退出（防双开）", force=True)
+        return 0
+
+    configure_log(args.debug)
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     apply_codex_style(app, [APP_DIR, APP_DIR / "assets"])
 
-    config = load_config(args.config)
+    config = load_config(args.config, logger=lambda msg: _log(msg, force=True))
     if args.pet is not None:
         config["pet"] = args.pet
     if args.scale is not None:
         config["scale"] = args.scale
+    if args.opacity is not None:
+        config["opacity"] = args.opacity
     if args.port is not None:
         config["port"] = args.port
+    config = normalize_config(config)
 
     pets = scan_pets([APP_PETS_ROOT])
-    pet = pick_pet(pets, config.get("pet"))
-    if pet is not None:
-        config["pet"] = pet.name
+    info = pick_pet(pets, config.get("pet"))
+    pet = None
+    if info is not None:
+        try:
+            pet = load_pet(info)
+            config["pet"] = pet.name
+        except ValueError as exc:
+            _log(f"加载宠物失败，将显示空占位: {exc}", force=True)
     save_config(args.config, config)
 
     widget = PetWidget(pet, config, pets)
 
     port = int(config.get("port", DEFAULT_PORT))
-    state_file = Path(config.get("state_file")) if config.get("state_file") else STATE_FILE
     listener = None
     try:
-        listener = StateListener(port=port, state_file=state_file)
+        listener = StateListener(port=port)
     except OSError as exc:
-        _log(f"警告：状态监听不可用（{exc}），仅保留手动状态切换。")
+        _log(f"警告：状态监听不可用（{exc}），仅保留手动状态切换。", force=True)
     if listener is not None:
-        listener.state_changed.connect(widget.apply_business)
+        listener.behavior_changed.connect(widget.apply_behavior)
         listener.action_changed.connect(widget.set_action)
         listener.title_changed.connect(widget.set_task_title)
-        # 信号参数是 "show"/"hide" 字符串：必须转换（直接连接会把
-        # "hide" 当 truthy 执行 show()，导致"关闭无效"）。
         listener.visibility_changed.connect(lambda cmd: apply_visibility_cmd(widget, cmd))
         listener.quit_requested.connect(app.quit)
+        listener.connection_changed.connect(widget.on_connection_changed)
+        widget.on_connection_changed(listener.connected)
+        widget.set_command_sender(listener.send_command)
 
     tray = None
-    if not args.no_tray:
+    if not args.no_tray and QSystemTrayIcon.isSystemTrayAvailable():
         tray = QSystemTrayIcon(widget.current_icon(), app)
         tray.setToolTip("DSH 桌宠")
         tray.setContextMenu(widget._menu)
         widget.pet_changed.connect(lambda: tray.setIcon(widget.current_icon()))
-        tray.activated.connect(lambda reason: widget.setVisible(not widget.isVisible()))
+        tray.activated.connect(
+            lambda reason: widget.toggle_visible()
+            if reason == QSystemTrayIcon.ActivationReason.Trigger
+            else None
+        )
         tray.show()
 
     widget.show()
