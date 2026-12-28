@@ -38,7 +38,7 @@ if (-not $Python) {
     }
 }
 if (-not $Python -or -not (Test-Path $Python)) {
-    throw "未找到 Python 3.11+。请安装 Python（https://www.python.org/downloads/，安装时勾选 Add to PATH），或使用 GitHub Release 中的预构建 DshPet.exe（install.ps1 -PetExe 指定）。"
+    throw "未找到 Python 3.11+。请安装 Python（https://www.python.org/downloads/，安装时勾选 Add to PATH），或使用 GitHub Releases 当前版本的完整运行包（DshPet.exe 与 _internal/ 同目录，install.ps1 -PetExe 指定其中的 DshPet.exe）。"
 }
 
 function Invoke-Native {

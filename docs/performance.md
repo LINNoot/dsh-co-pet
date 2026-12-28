@@ -132,7 +132,7 @@ python benchmarks/memory_probe.py --root . --variant new
 
 ## 6. 正确性验证
 
-- Python 核心/协议/界面测试：14 + 6 + 23 = **43 个 unittest**；另有
+- Python 核心/协议/界面测试：14 + 7 + 24 = **45 个 unittest**；另有
   `test_bubble.py`、`test_bubble_model.py`、`test_style.py` 中的气泡与
   样式断言（脚本方式运行）全部通过。
 - Node：状态机 58 项、可见性 10 项、本机 TCP 通道 7 项，共 **75 项全部通过**。

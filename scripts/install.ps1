@@ -176,8 +176,8 @@ if ($PetExe -and (Test-Path $PetExe)) {
         Write-Host "    [OK] 无现成 exe，将自动构建（Python 3.11+）或 pythonw 直启" -ForegroundColor Green
     } else {
         Write-Host "    [缺] 未找到 DshPet.exe，且本机无 Python 3.11+/pythonw 可自动构建" -ForegroundColor Red
-        Write-Host "         请从 GitHub Releases 下载 DshPet.exe，用 -PetExe 指定路径后重跑：" -ForegroundColor Yellow
-        Write-Host "         powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -PetExe D:\Downloads\DshPet.exe" -ForegroundColor Yellow
+        Write-Host "         请从 GitHub Releases 下载当前版本的完整运行包并解压（保留 DshPet.exe 同级的 _internal 目录），再用 -PetExe 指定其中的 DshPet.exe 重跑：" -ForegroundColor Yellow
+        Write-Host "         powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -PetExe D:\Downloads\DshPet\DshPet.exe" -ForegroundColor Yellow
         $preflightOk = $false
     }
 }
@@ -303,7 +303,7 @@ if (-not $PetExe) {
                     }
                 }
             } else {
-                throw "未找到 Python 3.11+，且无预构建 DshPet.exe。请安装 Python（https://www.python.org/downloads/，勾选 Add to PATH）后重试，或使用 GitHub Release 中的预构建 exe（-PetExe 指定）。"
+                throw "未找到 Python 3.11+，且无预构建完整运行包。请安装 Python（https://www.python.org/downloads/，勾选 Add to PATH）后重试，或从 GitHub Releases 下载当前版本的完整运行包，用 -PetExe 指定其中的 DshPet.exe（保留同级的 _internal 目录）。"
             }
         }
     }
