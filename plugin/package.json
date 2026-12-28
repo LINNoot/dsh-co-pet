@@ -2,6 +2,15 @@
   "name": "dsh-pet-bridge",
   "version": "0.3.0",
   "description": "DeepSeek Harness 桌宠桥接插件：订阅 DSH 的 agent 与会话事件，经本机 TCP 长连接驱动桌宠动画；侧边栏底部提供桌宠开关。",
+  "homepage": "https://github.com/LINNoot/dsh-pet-bridge#readme",
+  "bugs": {
+    "url": "https://github.com/LINNoot/dsh-pet-bridge/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/LINNoot/dsh-pet-bridge.git"
+  },
+  "author": "LINNoot",
   "type": "module",
   "main": "index.js",
   "icon": "./icon.png",
@@ -23,6 +32,9 @@
     "locale/*.json",
     "icon.png"
   ],
+  "scripts": {
+    "test": "node test/state.test.mjs && node test/visibility.test.mjs && node test/link.test.mjs && node test/inject.test.mjs"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"

@@ -90,7 +90,7 @@ scripts/   安装、卸载、构建
 docs/      截图、设计、测试和性能资料
 ```
 
-桥接插件也保留为 `plugin/` 下的独立目录，可单独作为 DSH 插件加载；但使用本项目时，一键安装已经会把它和桌宠一起装好。单独使用说明见 [plugin/README.md](plugin/README.md)。
+桥接插件已作为独立项目开源：[**LINNoot/dsh-pet-bridge**](https://github.com/LINNoot/dsh-pet-bridge)。本项目内置一份同版本副本，使用一键安装时会把它和桌宠一起装好；需要单独安装或开发插件时，请前往独立仓库。
 
 ## License
 

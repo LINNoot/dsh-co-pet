@@ -1,6 +1,8 @@
 # DSH 桌宠桥接插件（dsh-pet-bridge）
 
-这是 **dsh-co-pet** 项目自带的 DSH 桥接插件，负责把 DeepSeek Harness Desktop 的工作状态推送给本机桌宠。普通用户不需要单独安装它：项目根目录的 `scripts/install.ps1` 会连同桌宠端一起安装并配置好。
+本插件已独立开源：[**LINNoot/dsh-pet-bridge**](https://github.com/LINNoot/dsh-pet-bridge)。
+
+本目录是 **dsh-co-pet** 内置的同版本副本，负责把 DeepSeek Harness Desktop 的工作状态推送给本机桌宠。普通用户不需要单独安装它：项目根目录的 `scripts/install.ps1` 会连同桌宠端一起安装并配置好。独立安装、配置与测试说明以独立仓库为准。
 
 - 插件显示名：**DSH桥接 / DSH bridge**
 - 插件图标：`dsh-co` 的空闲状态
