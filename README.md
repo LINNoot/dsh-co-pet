@@ -8,6 +8,8 @@ DSH 开始任务、思考、调用工具、等待授权、审阅或完成任务�
 
 当前版本 0.3.0，支持 DeepSeek Harness 0.4.0-rc.1，适用 Windows 10/11。
 
+**最新版本与完整运行包：** [GitHub Releases](https://github.com/LINNoot/dsh-co-pet/releases/latest)
+
 ## 安装（DSH Desktop）
 
 1. 先安装并打开过一次 **DeepSeek Harness Desktop**，让桌面端生成 profile：
@@ -39,7 +41,7 @@ DSH 开始任务、思考、调用工具、等待授权、审阅或完成任务�
 
    在 DSH「插件」页应能看到 **DSH桥接**（图标是 dsh-co 的空闲状态）；侧边栏底部会出现桌宠开关。如果开关处于关闭状态，点一下即可拉起桌宠。
 
-> 本机有 Python 3.11+ 时，安装脚本会自动准备运行端。没有 Python 时，请先从 Releases 下载当前版本的完整运行包并解压（保留 `DshPet.exe` 同级的 `_internal` 目录），再运行：
+> 本机有 Python 3.11+ 时，安装脚本会自动准备运行端。没有 Python 时，请先从 [Releases](https://github.com/LINNoot/dsh-co-pet/releases/latest) 下载当前版本的完整运行包并解压（保留 `DshPet.exe` 同级的 `_internal` 目录），再运行：
 >
 > ```powershell
 > powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -PetExe D:\Downloads\DshPet\DshPet.exe
