@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Desktop pet bridge",
+    "title": "DSH bridge",
     "description": "Streams DeepSeek Harness session and tool activity to a desktop pet running on this computer, with matching animations for task start, tool calls, approval waits, code edits, and completion. A button at the bottom of the sidebar turns the pet on or off. The plugin talks to the pet only over a local loopback TCP connection. Right-click the pet window to open its settings page for appearance, actions, and previews; the tray menu also has Open settings. The desktop pet app must match this plugin's version."
   }
 }

@@ -98,6 +98,9 @@ NAME_MAX_LENGTH = 16
 FRAME_MS_MIN, FRAME_MS_MAX, FRAME_MS_DEFAULT = 40, 2000, 100
 DURATION_MIN, DURATION_MAX = 200, 60000
 FRAME_COUNT_MAX = 64
+# 错误动作的“自动”时长下限：失败动画很短时循环播放到至少 3 秒，
+# 避免异常提示一闪而过。显式选择的固定时长优先。
+ERROR_MIN_VISIBLE_MS = 3000
 
 
 def default_action(slot: str) -> dict[str, Any]:
@@ -222,7 +225,10 @@ class ActionSpec:
         """Total one-shot duration: explicit value, else frames × frame_ms."""
         if self.duration_ms > 0:
             return self.duration_ms
-        return max(1, self.frame_count) * self.frame_ms
+        natural = max(1, self.frame_count) * self.frame_ms
+        if self.trigger == "error":
+            return max(natural, ERROR_MIN_VISIBLE_MS)
+        return natural
 
 
 def resolve_actions(

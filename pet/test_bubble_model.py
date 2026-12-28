@@ -74,6 +74,9 @@ def main():
     check("错误短语=发生错误", m.phrase == BubbleModel.PHRASE_ERROR)
     check("错误状态=error", m.status == "error")
     check("错误第二行", m.body == "LLM 超时")
+    m.set_user_prompt("修复错误后的新任务")
+    check("新指令清除错误状态色", m.status == "ok")
+    m.set_error("LLM 超时")
 
     # ---- AI 总结锁定 + 完成展示 ----
     m.set_summary("全部完成，共修改 12 个文件")
@@ -82,6 +85,7 @@ def main():
     m.set_done("总结文本")
     check("完成标记", m.completed)
     check("完成短语=任务完成", m.phrase == BubbleModel.PHRASE_DONE)
+    check("完成状态=done（用于成功色）", m.status == "done")
     check("完成气泡可见", m.visible)
     m.clear_completed()
     check("完成结束复位", not m.completed and not m.visible)

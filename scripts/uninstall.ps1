@@ -2,7 +2,7 @@
 #
 # 用法：
 #   powershell -ExecutionPolicy Bypass -File scripts/uninstall.ps1
-#     [-Profile web] [-RemovePlugin] [-RemovePetDir] [-NoRemoveShortcut]
+#     [-Profile <name>] [-RemovePlugin] [-RemovePetDir] [-NoRemoveShortcut]
 #
 # 行为：
 #   1. 从 profile 的 cordis.patch.yml 移除 pet-bridge 覆盖；
@@ -14,7 +14,7 @@
 # 注意：-RemovePlugin 需要 dsh 命令可用；仅装过插件（未用安装脚本部署
 # 桌宠）时不要用 -RemovePetDir（它删的是 %LOCALAPPDATA%\dsh-pet）。
 param(
-    [string]$Profile = "web",
+    [string]$Profile = "",
     [switch]$RemovePlugin,
     [switch]$RemovePetDir,
     [switch]$NoRemoveShortcut
@@ -32,9 +32,29 @@ function Write-Utf8NoBom([string]$Path, [string]$Content) {
 }
 
 # ---------- 1. 移除 profile 覆盖 ----------
-if ($env:DSH_HOME) { $profileDir = Join-Path (Join-Path $env:DSH_HOME "profiles") $Profile }
-else { $profileDir = Join-Path (Join-Path $env:USERPROFILE ".dsh\profiles") $Profile }
+# 与 install.ps1 同样的自动识别顺序：当前会话 → Desktop → Web → 唯一自定义 profile。
+$profilesRoot = if ($env:DSH_HOME) {
+    Join-Path $env:DSH_HOME "profiles"
+} else {
+    Join-Path $env:USERPROFILE ".dsh\profiles"
+}
+if (-not $Profile -and $env:DSH_PROFILE) {
+    $envProfileDir = Join-Path $profilesRoot $env:DSH_PROFILE
+    if (Test-Path $envProfileDir) { $Profile = $env:DSH_PROFILE }
+}
+if (-not $Profile) {
+    foreach ($candidate in @("desktop", "web")) {
+        if (Test-Path (Join-Path $profilesRoot $candidate)) { $Profile = $candidate; break }
+    }
+}
+if (-not $Profile -and (Test-Path $profilesRoot)) {
+    $existingProfiles = @(Get-ChildItem $profilesRoot -Directory -ErrorAction SilentlyContinue)
+    if ($existingProfiles.Count -eq 1) { $Profile = $existingProfiles[0].Name }
+}
+if (-not $Profile) { $Profile = "desktop" }
+$profileDir = Join-Path $profilesRoot $Profile
 $patchFile = Join-Path $profileDir "cordis.patch.yml"
+Write-Step "卸载 profile：$Profile"
 if (Test-Path $patchFile) {
     Write-Step "从 $patchFile 移除 pet-bridge 覆盖"
     $lines = Get-Content $patchFile
@@ -99,6 +119,17 @@ if ($RemovePlugin) {
             Write-Host "    未找到 profile 文件 $profilePkg —— 请手动执行：dsh plugin --profile $Profile remove dsh-pet-bridge" -ForegroundColor Yellow
         }
     }
+    # pnpm/DSH 的 remove 可能留下 node_modules 下的链接。注册已移除时它
+    # 不会加载，但仍会影响下次安装，顺手清理（只删除链接，不碰源码）。
+    $pluginLink = Join-Path $profileDir "node_modules\dsh-pet-bridge"
+    if (Test-Path $pluginLink) {
+        $linkItem = Get-Item $pluginLink -Force
+        if ($linkItem.LinkType -eq "Junction") {
+            & cmd.exe /d /s /c "rmdir `"$pluginLink`""
+        } else {
+            Remove-Item $pluginLink -Recurse -Force
+        }
+    }
 }
 
 # ---------- 3. 快捷方式 ----------
@@ -121,8 +152,9 @@ if ($RemovePetDir) {
         if (Test-Path $petsDst) {
             $item = Get-Item $petsDst -Force -ErrorAction SilentlyContinue
             if ($null -ne $item -and $item.LinkType -eq "Junction") {
-                # PS 5.1 对 junction 的 Remove-Item -Force 仍会弹确认框，显式关闭
-                Remove-Item $petsDst -Force -Confirm:$false
+                # PS 5.1 对 junction 的 Remove-Item 可能抛 NullReferenceException。
+                & cmd.exe /d /s /c "rmdir `"$petsDst`""
+                if (Test-Path $petsDst) { throw "无法解除 pets junction: $petsDst" }
                 Write-Host "    已解除 pets 链接（源码 pet/pets/ 保留）"
             }
         }
@@ -131,4 +163,4 @@ if ($RemovePetDir) {
 }
 
 Write-Host ""
-Write-Host "卸载完成。请重启 DSH 使插件移除生效。" -ForegroundColor Green
+Write-Host "卸载完成。请完全退出并重新打开 DeepSeek Harness Desktop 使插件移除生效。" -ForegroundColor Green

@@ -2,12 +2,12 @@
 #
 # 用法：
 #   powershell -ExecutionPolicy Bypass -File scripts/install.ps1
-#     [-Profile web] [-PluginDir <插件目录绝对路径>] [-PetDir <桌宠目录>]
+#     [-Profile <name>] [-PluginDir <插件目录绝对路径>] [-PetDir <桌宠目录>]
 #     [-InstallPetTo <目标目录>] [-PetExe <桌宠 exe 路径>] [-NoShortcut] [-NoAutoLaunch]
 #     [-Force]（已存在 pet-bridge 覆盖时也强制重写）
 #
 # 行为：
-#   0. 前置检查：DSH profile 必须存在（需装过 DSH 并跑过一次 dsh web）、
+#   0. 前置检查：DSH Desktop profile 必须存在（需安装并打开过一次桌面端）、
 #      桌宠 exe 必须可用（-PetExe 指定 / 部署目录已有 / 仓库 dist/ / 自动构建），
 #      缺任一条件立即明确报错中止（不再装到一半才失败）；
 #   1. 把桌宠应用（pet/）复制到目标目录（默认 $env:LOCALAPPDATA\dsh-pet），
@@ -21,7 +21,7 @@
 #   无现成 exe 时：优先自动构建（Python 3.11+，调 scripts/build.ps1），
 #   否则回退 pythonw 直启并自动 pip 安装桌宠依赖（PySide6/Pillow）。
 param(
-    [string]$Profile = "web",
+    [string]$Profile = "",
     [string]$PluginDir = "",
     [string]$PetDir = "",
     [string]$InstallPetTo = "",
@@ -35,11 +35,13 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $distExe = Join-Path $RepoRoot "dist\DshPet.exe"
 
-# pnpm 可能只装在用户级 npm 全局目录（未入 PATH）
+# pnpm 可能只装在用户级 npm 全局目录（未入 PATH）。只追加到 PATH 末尾，
+# 不能放在最前面：该目录可能还有旧版全局 dsh shim，抢先命中会绕过
+# DSH Desktop 自带的 CLI，甚至把含空格路径当成多个包名。
 if (-not (Get-Command pnpm -ErrorAction SilentlyContinue)) {
     $npmBin = Join-Path $env:APPDATA "npm"
     if (Test-Path (Join-Path $npmBin "pnpm.cmd")) {
-        $env:PATH = "$npmBin;$env:PATH"
+        $env:PATH = "$env:PATH;$npmBin"
     }
 }
 
@@ -56,20 +58,87 @@ function Write-Utf8NoBom([string]$Path, [string]$Content) {
     [System.IO.File]::WriteAllText($Path, $Content, [System.Text.UTF8Encoding]::new($false))
 }
 
+function Deploy-PetRuntime([string]$SourceExe, [string]$DestinationDir) {
+    # Copy an executable and its onedir _internal companion into the deployment.
+    $sourceDir = Split-Path -Parent $SourceExe
+    $targetExe = Join-Path $DestinationDir (Split-Path -Leaf $SourceExe)
+    Copy-Item -LiteralPath $SourceExe -Destination $targetExe -Force
+    $sourceInternal = Join-Path $sourceDir "_internal"
+    $targetInternal = Join-Path $DestinationDir "_internal"
+    if (Test-Path -LiteralPath $sourceInternal) {
+        if (Test-Path -LiteralPath $targetInternal) {
+            Remove-Item -LiteralPath $targetInternal -Recurse -Force
+        }
+        Copy-Item -LiteralPath $sourceInternal -Destination $targetInternal -Recurse -Force
+    } elseif (Test-Path -LiteralPath $targetInternal) {
+        Remove-Item -LiteralPath $targetInternal -Recurse -Force
+    }
+    return $targetExe
+}
+
+function Add-ProfileBundleRegistration([string]$PackageFile, [string]$PluginName) {
+    # `dsh plugin add` forwards to pnpm add: when the dependency already exists
+    # it is a no-op and will not restore a bundle that the plugin manager
+    # disabled. Add the bundle back to the profile package in that case.
+    if (-not (Test-Path -LiteralPath $PackageFile)) { return $false }
+    try {
+        $package = Get-Content -LiteralPath $PackageFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($null -eq $package.dependencies.PSObject.Properties[$PluginName]) { return $false }
+        $bundles = @($package.dsh.profile.bundles)
+        if ($bundles -contains $PluginName) { return $false }
+        $package.dsh.profile.bundles = @($bundles + $PluginName)
+        Write-Utf8NoBom $PackageFile ($package | ConvertTo-Json -Depth 10)
+        return $true
+    } catch {
+        return $false
+    }
+}
+
 # ---------- 0. 前置检查（preflight）----------
 # 明确告知全新用户缺什么、怎么补，避免装到一半才失败。
-$profileDir = ""
-if ($env:DSH_HOME) { $profileDir = Join-Path (Join-Path $env:DSH_HOME "profiles") $Profile }
-else { $profileDir = Join-Path (Join-Path $env:USERPROFILE ".dsh\profiles") $Profile }
+# 自动识别 profile：优先当前 DSH 会话，其次 Desktop，再其次 Web；
+# 只有一个自定义 profile 时直接用它。显式 -Profile 始终优先。
+$profilesRoot = if ($env:DSH_HOME) {
+    Join-Path $env:DSH_HOME "profiles"
+} else {
+    Join-Path $env:USERPROFILE ".dsh\profiles"
+}
+$profileReason = "自动识别"
+if (-not $Profile -and $env:DSH_PROFILE) {
+    $envProfileDir = Join-Path $profilesRoot $env:DSH_PROFILE
+    if (Test-Path $envProfileDir) {
+        $Profile = $env:DSH_PROFILE
+        $profileReason = "当前 DSH 会话"
+    }
+}
+if (-not $Profile) {
+    foreach ($candidate in @("desktop", "web")) {
+        if (Test-Path (Join-Path $profilesRoot $candidate)) {
+            $Profile = $candidate
+            $profileReason = if ($candidate -eq "desktop") { "发现 Desktop profile" } else { "发现 Web profile" }
+            break
+        }
+    }
+}
+if (-not $Profile -and (Test-Path $profilesRoot)) {
+    $existingProfiles = @(Get-ChildItem $profilesRoot -Directory -ErrorAction SilentlyContinue)
+    if ($existingProfiles.Count -eq 1) {
+        $Profile = $existingProfiles[0].Name
+        $profileReason = "唯一的自定义 profile"
+    }
+}
+if (-not $Profile) { $Profile = "desktop" }
+$profileDir = Join-Path $profilesRoot $Profile
 
 Write-Step "前置检查"
+Write-Host "    目标 DSH profile: $Profile（$profileReason）"
 $preflightOk = $true
 
 # ① DSH 必须已安装且跑过一次（profile 存在，插件才能注册进去）
 if (-not (Test-Path $profileDir)) {
     Write-Host "    [缺] 未找到 DSH profile: $profileDir" -ForegroundColor Red
-    Write-Host "         请先安装并启动一次 DeepSeek Harness（dsh web），" -ForegroundColor Yellow
-    Write-Host "         确认 ~/.dsh/profiles/$Profile 生成后再运行本脚本。" -ForegroundColor Yellow
+    Write-Host "         请先安装并打开一次 DeepSeek Harness Desktop，" -ForegroundColor Yellow
+    Write-Host "         确认 profile 目录生成后再运行本脚本。" -ForegroundColor Yellow
     $preflightOk = $false
 } else {
     Write-Host "    [OK] DSH profile: $profileDir" -ForegroundColor Green
@@ -88,8 +157,19 @@ if ($PetExe -and (Test-Path $PetExe)) {
     $pyLauncher = Get-Command py -ErrorAction SilentlyContinue
     $py3 = $false
     if ($pyLauncher) {
-        $probe = & py -3 -c "import sys; print(1 if sys.version_info >= (3, 11) else 0)" 2>$null
-        if ($LASTEXITCODE -eq 0 -and $probe -match "1") { $py3 = $true }
+        # py.exe 可能已安装但没有任何 Python 3 运行时；错误不能中断回退。
+        $oldErrorAction = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $probe = & py -3 -c "import sys; print(1 if sys.version_info >= (3, 11) else 0)" 2>$null
+            $probeExit = $LASTEXITCODE
+        } catch {
+            $probe = $null
+            $probeExit = 1
+        } finally {
+            $ErrorActionPreference = $oldErrorAction
+        }
+        if ($probeExit -eq 0 -and $probe -match "1") { $py3 = $true }
     }
     $pythonw = Get-Command pythonw.exe -ErrorAction SilentlyContinue
     if ($py3 -or $pythonw) {
@@ -133,8 +213,12 @@ if (Test-Path $petsSrc) {
     if (Test-Path $petsDst) {
         $item = Get-Item $petsDst -Force
         if ($item.LinkType -eq "Junction") {
-            # PS 5.1 对 junction 的 Remove-Item -Force 仍会弹确认框，显式关闭
-            Remove-Item $petsDst -Force -Confirm:$false
+            # Windows PowerShell 5.1 删除 junction 时 Remove-Item 可能报
+            # NullReferenceException；用 rmdir 只移除链接本身，不碰源目录。
+            & cmd.exe /d /s /c "rmdir `"$petsDst`""
+            if (Test-Path $petsDst) {
+                throw "无法解除旧 pets junction: $petsDst"
+            }
         } else {
             Remove-Item $petsDst -Recurse -Force -Confirm:$false
         }
@@ -144,13 +228,14 @@ if (Test-Path $petsSrc) {
 }
 $petConfig = Join-Path $InstallPetTo "pet_config.json"
 if (-not (Test-Path $petConfig)) {
-    Write-Utf8NoBom $petConfig '{"version": 2, "pet": null, "scale": 1.0, "opacity": 1.0, "port": 47890, "always_on_top": true, "auto_edge": false, "click_action": "none", "hover_action": "waving", "muted": true, "show_status_text": false, "show_bubble": true}'
+    Write-Utf8NoBom $petConfig '{"version": 2, "pet": "dsh-co", "scale": 1.0, "opacity": 1.0, "port": 47890, "always_on_top": true, "auto_edge": false, "click_action": "none", "hover_action": "waving", "muted": true, "show_status_text": false, "show_bubble": true}'
 }
 
 # 构建产物（dist/DshPet.exe）存在时自动复制到部署目录（优先使用打包版）
 if (Test-Path $distExe) {
-    Copy-Item $distExe $InstallPetTo -Force
-    Write-Host "    已复制构建产物: $(Get-Item (Join-Path $InstallPetTo 'DshPet.exe') | Select-Object -ExpandProperty LastWriteTime)"
+    [void](Deploy-PetRuntime $distExe $InstallPetTo)
+    $runtimeNote = if (Test-Path (Join-Path (Split-Path -Parent $distExe) "_internal")) { "（onedir，含 _internal）" } else { "" }
+    Write-Host "    已复制构建产物${runtimeNote}: $(Get-Item (Join-Path $InstallPetTo 'DshPet.exe') | Select-Object -ExpandProperty LastWriteTime)"
 }
 
 # 桌宠可执行文件：优先用户指定；其次已构建的 exe；否则自动构建（有 Python）
@@ -158,8 +243,7 @@ if (Test-Path $distExe) {
 # -PetExe 指定的 exe 统一复制进部署目录（桌宠按 exe 所在目录扫描 pets/，
 # exe 留在下载目录会导致"未找到宠物包"）。
 if ($PetExe -and $PetExe -notmatch "pythonw" -and (Test-Path $PetExe)) {
-    $deployedExe = Join-Path $InstallPetTo (Split-Path -Leaf $PetExe)
-    Copy-Item $PetExe $deployedExe -Force
+    $deployedExe = Deploy-PetRuntime $PetExe $InstallPetTo
     $PetExe = $deployedExe
     Write-Host "    已复制桌宠 exe 到部署目录: $deployedExe"
 }
@@ -174,8 +258,7 @@ if (-not $PetExe) {
             Write-Host "    dist/DshPet.exe 不存在，尝试自动构建（需要 Python 3.11+）…" -ForegroundColor Yellow
             & powershell -ExecutionPolicy Bypass -File $buildScript
             if ($LASTEXITCODE -eq 0 -and (Test-Path $distExe)) {
-                Copy-Item $distExe $InstallPetTo -Force
-                $PetExe = $built
+                $PetExe = Deploy-PetRuntime $distExe $InstallPetTo
             }
         }
         if (-not $PetExe) {
@@ -188,8 +271,18 @@ if (-not $PetExe) {
             if (-not $pythonw) {
                 $pyLauncher = Get-Command py -ErrorAction SilentlyContinue
                 if ($pyLauncher) {
-                    $probe = & py -3 -c "import sys, os; print(os.path.join(os.path.dirname(sys.executable), 'pythonw.exe'))" 2>$null
-                    if ($LASTEXITCODE -eq 0 -and $probe -and (Test-Path $probe.Trim())) { $pythonw = $probe.Trim() }
+                    $oldErrorAction = $ErrorActionPreference
+                    $ErrorActionPreference = "Continue"
+                    try {
+                        $probe = & py -3 -c "import sys, os; print(os.path.join(os.path.dirname(sys.executable), 'pythonw.exe'))" 2>$null
+                        $probeExit = $LASTEXITCODE
+                    } catch {
+                        $probe = $null
+                        $probeExit = 1
+                    } finally {
+                        $ErrorActionPreference = $oldErrorAction
+                    }
+                    if ($probeExit -eq 0 -and $probe -and (Test-Path $probe.Trim())) { $pythonw = $probe.Trim() }
                 }
             }
             if ($pythonw) {
@@ -222,8 +315,41 @@ Write-Step "安装 dsh-pet-bridge 到 profile '$Profile'"
 $pluginAbs = [System.IO.Path]::GetFullPath($PluginDir)
 $dshCmd = Get-Command dsh -ErrorAction SilentlyContinue
 if ($dshCmd) {
+    Write-Host "    使用 DSH 命令: $($dshCmd.Source)"
     & dsh plugin --profile $Profile add $pluginAbs
-    if ($LASTEXITCODE -ne 0) { Write-Host "    dsh plugin add 失败（退出码 $LASTEXITCODE）——插件可能已安装，可忽略" -ForegroundColor Yellow }
+    $pluginExit = $LASTEXITCODE
+    $profilePkg = Join-Path $profileDir "package.json"
+    $pluginRegistered = $false
+    if (Test-Path $profilePkg) {
+        try {
+            $pkg = Get-Content $profilePkg -Raw -Encoding UTF8 | ConvertFrom-Json
+            $pluginRegistered = (
+                $null -ne $pkg.dependencies.'dsh-pet-bridge' -and
+                ($pkg.dsh.profile.bundles -contains "dsh-pet-bridge")
+            )
+        } catch {
+            $pluginRegistered = $false
+        }
+        if (-not $pluginRegistered -and (Add-ProfileBundleRegistration $profilePkg "dsh-pet-bridge")) {
+            $addedBundle = Get-Content $profilePkg -Raw -Encoding UTF8 | ConvertFrom-Json
+            $pluginRegistered = (
+                $null -ne $addedBundle.dependencies.'dsh-pet-bridge' -and
+                ($addedBundle.dsh.profile.bundles -contains "dsh-pet-bridge")
+            )
+            if ($pluginRegistered) {
+                Write-Host "    依赖已存在但桥接未启用，已补写 bundle 注册" -ForegroundColor Yellow
+            }
+        }
+    }
+    if (-not $pluginRegistered) {
+        Write-Host "    [错] dsh plugin add 失败（退出码 $pluginExit），dsh-pet-bridge 未写入 profile。" -ForegroundColor Red
+        Write-Host "         请关闭可能占用 profile 的 DSH/终端窗口后重试本脚本。" -ForegroundColor Yellow
+        Write-Host "         也可手动执行：dsh plugin --profile $Profile add `"$pluginAbs`"" -ForegroundColor Yellow
+        exit 1
+    }
+    if ($pluginExit -ne 0) {
+        Write-Host "    dsh plugin add 返回 $pluginExit，但 profile 中已确认存在 dsh-pet-bridge，继续。" -ForegroundColor Yellow
+    }
 } else {
     # dsh 命令不可用（它只内置在 DSH 运行环境）：手动把插件注册进 profile——
     # 直接编辑 profile 的 package.json（dependencies + bundles 列表），效果与
@@ -337,9 +463,19 @@ if (-not $NoShortcut) {
     } else {
         $sc.WorkingDirectory = Split-Path -Parent $PetExe
     }
+    # Prefer the deployed multi-size dsh-co icon so the shortcut also has it
+    # when the launcher falls back to pythonw (whose own icon is the Python logo).
+    $shortcutIcon = Join-Path $InstallPetTo "assets\DshPet.ico"
+    if (Test-Path -LiteralPath $shortcutIcon) {
+        $sc.IconLocation = "${shortcutIcon},0"
+    } elseif ($PetExe -notmatch "pythonw") {
+        $sc.IconLocation = "${PetExe},0"
+    } else {
+        $sc.IconLocation = ",0"
+    }
     $sc.Save()
 }
 
 Write-Host ""
-Write-Host "安装完成。请重启 DSH（dsh web）使插件生效；桌宠将随 DSH 启动。" -ForegroundColor Green
+Write-Host "安装完成（profile: $Profile）。请完全退出并重新打开 DeepSeek Harness Desktop；桌宠将随桌面端启动。" -ForegroundColor Green
 Write-Host "桌宠也可通过快捷方式或直接运行 '$PetExe' 手动启动。" -ForegroundColor Green

@@ -25,7 +25,7 @@ CONFIG_VERSION = 2
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "version": CONFIG_VERSION,
-    "pet": None,
+    "pet": "dsh-co",
     "scale": 1.0,
     "opacity": 1.0,
     "port": 47890,
@@ -100,7 +100,7 @@ def normalize_config(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, Mapping):
         return config
 
-    config["pet"] = _pet_name(raw.get("pet"))
+    config["pet"] = _pet_name(raw.get("pet")) or config["pet"]
     config["scale"] = _float(raw.get("scale"), 0.5, 2.5, config["scale"])
     config["opacity"] = _float(raw.get("opacity"), 0.3, 1.0, config["opacity"])
     config["port"] = _int(raw.get("port"), 1024, 65535, config["port"])

@@ -310,6 +310,12 @@ class StateListener(QObject):
             self._emit_mode("review", detail, "review")
             return
 
+        if key == "syncwaiting":
+            # Connection snapshot: restore the waiting animation without
+            # resurrecting a waiting bubble.
+            self._emit_mode("waiting", detail or "等待你的输入", "sync")
+            return
+
         if key in (
             "agentstart",
             "pretooluse",

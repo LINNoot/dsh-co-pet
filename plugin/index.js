@@ -56,6 +56,22 @@ const ACTIVITY_TYPES = new Set([
   "todo/write",
 ]);
 
+/**
+ * 顶层会话判定。
+ *
+ * DSH 0.4 的真实 v4 SessionHeader 会显式写入 `delegationDepth: 0`（不是缺省
+ * 字段）；子代理才有 depth >= 1，side / rewind 子会话有 origin。旧实现用
+ * `delegationDepth === undefined` 会把所有真实顶层会话都误判为子会话，
+ * 导致 user/message、工具事件、turn/end 全被过滤，气泡只剩 agent/status
+ * 的泛化文案，也不会收到完成事件。
+ */
+export function isRootSession(session) {
+  if (!session) return false;
+  const header = session.header;
+  if (!header) return true; // 兼容没有 header 的轻量测试替身
+  return !header.origin && (header.delegationDepth ?? 0) === 0;
+}
+
 const expandHome = (p) => {
   if (p === "~") return os.homedir();
   if (p.startsWith("~/") || p.startsWith("~\\")) {
@@ -67,10 +83,7 @@ const expandHome = (p) => {
 export function apply(ctx, config = {}) {
   const logger = ctx.logger ?? console;
 
-  // 顶层会话判定：子代理会话 header 带 origin:'subagent' / delegationDepth；
-  // side/rewind 子会话同样不算普通顶层会话（与旧逻辑一致）。
-  const isRootSession = (session) =>
-    Boolean(session) && !session.header?.origin && session.header?.delegationDepth === undefined;
+  // 顶层会话判定见模块级导出 isRootSession（DSH 0.4 顶层 depth=0）。
   const isRootAgent = (agent) => isRootSession(agent?.session);
 
   let bridge = null;

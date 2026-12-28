@@ -1,0 +1,7 @@
+{
+  "id": "stickman",
+  "displayName": "测试菌",
+  "description": "测试菌：最简单的线条火柴人，圆形脑袋、直线身体和四肢。由 make_stickman_pet.py 代码生成，作为测试用宠物。",
+  "spriteVersionNumber": 1,
+  "spritesheetPath": "spritesheet.webp"
+}

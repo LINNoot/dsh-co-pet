@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import json
 import shutil
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -24,7 +26,8 @@ from animation_model import (  # noqa: E402
     swap_trigger,
 )
 from pet_config import default_config, load_config  # noqa: E402
-from pet_loader import load_pet, scan_pets  # noqa: E402
+from pet_loader import inspect_pet, load_pet, scan_pets  # noqa: E402
+from pet_settings import DURATION_OPTION_MS  # noqa: E402
 from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
@@ -33,8 +36,31 @@ class WidgetTestBase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
-        cls.infos = scan_pets([HERE])
+        cls._extra_pet_dir = None
+        infos = scan_pets([HERE])
+        if len(infos) < 2 and infos:
+            # Keep the two-pet tests meaningful when the working tree only has
+            # one bundled pet. Clone into the OS temp dir; never touch pets/.
+            cls._extra_pet_dir = Path(tempfile.mkdtemp(prefix="dsh-pet-widget-"))
+            clone = cls._extra_pet_dir / f"{infos[0].name}-variant"
+            shutil.copytree(infos[0].path, clone)
+            meta_path = clone / "pet.json"
+            meta = (
+                json.loads(meta_path.read_text(encoding="utf-8"))
+                if meta_path.is_file()
+                else {}
+            )
+            meta["id"] = f"{infos[0].name}-variant"
+            meta["displayName"] = "测试备用"
+            meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+            infos.append(inspect_pet(clone))
+        cls.infos = infos
         cls.pet = load_pet(cls.infos[0])
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._extra_pet_dir is not None:
+            shutil.rmtree(cls._extra_pet_dir, ignore_errors=True)
 
     def setUp(self):
         self.tmp = HERE / ".tmp_test" / f"widget_{os.getpid()}_{self._testMethodName}"
@@ -64,6 +90,12 @@ class WidgetTestBase(unittest.TestCase):
         self.widget._playback.deadline = time.monotonic() - 1.0
         self.widget._on_frame_tick()
         self.app.processEvents()
+
+    def select_combo_data(self, combo, value):
+        index = combo.findData(value)
+        if index < 0:
+            self.fail(f"下拉选项中没有 {value!r}")
+        combo.setCurrentIndex(index)
 
 
 class BehaviorTests(WidgetTestBase):
@@ -108,14 +140,14 @@ class BehaviorTests(WidgetTestBase):
         widget = self.widget
         root = self.tmp / "import_root"
         root.mkdir()
-        source = self.tmp / "incoming" / "yuexinmiao"
-        shutil.copytree(HERE / "pets" / "yuexinmiao", source)
+        source = self.tmp / "incoming" / "stickman"
+        shutil.copytree(HERE / "pets" / "stickman", source)
         pet_app.APP_PETS_ROOT = root
         ok, message = widget.import_pet_from(source)
         self.assertTrue(ok, message)
-        self.assertEqual([info.name for info in widget.pets], ["yuexinmiao"])
-        self.assertEqual(widget.pet.name, "yuexinmiao")
-        self.assertTrue((root / "pets" / "yuexinmiao" / "spritesheet.webp").is_file())
+        self.assertEqual([info.name for info in widget.pets], ["stickman"])
+        self.assertEqual(widget.pet.name, "stickman")
+        self.assertTrue((root / "pets" / "stickman" / "spritesheet.webp").is_file())
         ok2, message2 = widget.import_pet_from(source)
         self.assertFalse(ok2)
         self.assertIn("已存在同名", message2)
@@ -163,6 +195,32 @@ class BehaviorTests(WidgetTestBase):
         self.assertEqual(widget._playback_slot, "waiting")
         self.assertEqual(widget._business_mode, "waiting")
 
+    def test_completion_timers_restore_idle(self):
+        widget = self.widget
+        widget.apply_behavior("mode:waiting", "等待你的输入", "activity")
+        widget.apply_behavior("trigger:complete", "任务完成", "activity")
+        self.assertTrue(widget._completed)
+        self.assertEqual(widget._completed_timer.interval(), 10000)
+        self.assertEqual(widget._waiting_timer.interval(), 20000)
+        self.assertTrue(widget._completed_timer.isActive())
+        self.assertTrue(widget._waiting_timer.isActive())
+
+        # 完成动画结束只切回 waiting 播放，不应提前取消完成/空闲定时器。
+        self.finish_playback()
+        self.assertEqual(widget._business_mode, "waiting")
+        self.assertTrue(widget._completed_timer.isActive())
+        self.assertTrue(widget._waiting_timer.isActive())
+
+        widget._on_completed_timeout()
+        self.assertFalse(widget._bubble.isVisible())
+        self.assertEqual(widget._business_mode, "waiting")
+        self.assertTrue(widget._waiting_timer.isActive())
+
+        widget._on_waiting_timeout()
+        self.assertEqual(widget._business_mode, "idle")
+        self.assertEqual(widget._playback_slot, "idle")
+        self.assertIsNone(widget._once_trigger)
+
     def test_bubble_interrupt_hover_and_user_reset(self):
         widget = self.widget
         widget.apply_behavior("mode:running", "开始新任务", "user")
@@ -197,6 +255,75 @@ class BehaviorTests(WidgetTestBase):
         self.assertIn("任务标题", widget._bubble._title_label.text())
         self.assertIn("等待你的输入", widget._bubble._title_label.text())
         self.assertEqual(widget._bubble._body_label.text(), "AI 总结")
+
+    def test_reconnect_sync_clears_stale_bubble_but_keeps_running_feedback(self):
+        widget = self.widget
+        widget.apply_behavior("mode:running", "旧任务", "user")
+        widget.set_action("正在重构模块", "ok", "action")
+        widget.set_task_title("旧任务标题")
+        widget.apply_behavior("trigger:complete", "done", "complete")
+        self.assertTrue(widget._completed)
+        self.assertTrue(widget._completed_timer.isActive())
+        self.assertTrue(widget._bubble.isVisible())
+
+        # DSH restart/reconnect: SessionStart must drop the old task display.
+        widget.apply_behavior("mode:idle", "DSH 已启动", "session")
+        self.assertFalse(widget._completed)
+        self.assertFalse(widget._completed_timer.isActive())
+        self.assertFalse(widget._waiting_timer.isActive())
+        self.assertFalse(widget._bubble.isVisible())
+        self.assertEqual(widget._model.title, "")
+        self.assertEqual(widget._task_text, "")
+        self.assertEqual(widget._model.body, "")
+        self.assertEqual(widget._business_mode, "idle")
+
+        # A waiting-mode snapshot restores the animation, not a stale bubble.
+        widget.apply_behavior("mode:waiting", "等待你的输入", "sync")
+        self.assertEqual(widget._business_mode, "waiting")
+        self.assertEqual(widget._playback_slot, "waiting")
+        self.assertFalse(widget._bubble.isVisible())
+
+        # A running snapshot after an action should still explain what it is
+        # doing instead of showing a title with an empty status phrase.
+        widget.apply_behavior("mode:running", "任务进行中", "activity")
+        widget.set_task_title("新任务")
+        self.assertTrue(widget._bubble.isVisible())
+        title = widget._bubble._title_label.text()
+        self.assertIn("新任务", title)
+        self.assertIn("执行任务", title)
+
+    def test_bubble_tracks_characters_and_is_centered_above_pet(self):
+        widget = self.widget
+        widget.move(200, 200)
+        widget.apply_behavior("mode:running", "开始新任务", "user")
+        self.app.processEvents()
+        bubble = widget._bubble
+        self.assertTrue(bubble.isVisible())
+        card_w = bubble.width() - 2 * pet_app.BUBBLE_SHADOW_M
+        self.assertEqual(
+            bubble.x() + pet_app.BUBBLE_SHADOW_M,
+            widget.x() + (widget.width() - card_w) // 2,
+        )
+        # 无圆圈时没有右侧空白；hover 出现中断圆圈时才扩宽，中心线保持不变。
+        widget._on_bubble_hover(False)
+        self.assertEqual(widget._circle.mode(), pet_app.StatusCircle.MODE_HIDDEN)
+        hidden_w = bubble.width() - 2 * pet_app.BUBBLE_SHADOW_M
+        widget._on_bubble_hover(True)
+        self.app.processEvents()
+        self.assertEqual(widget._circle.mode(), pet_app.StatusCircle.MODE_INTERRUPT)
+        visible_w = bubble.width() - 2 * pet_app.BUBBLE_SHADOW_M
+        self.assertEqual(
+            visible_w,
+            hidden_w + pet_app.BUBBLE_CIRCLE_D + pet_app.BUBBLE_CIRCLE_GAP,
+        )
+        self.assertEqual(
+            bubble.x() + pet_app.BUBBLE_SHADOW_M,
+            widget.x() + (widget.width() - visible_w) // 2,
+        )
+        widget._on_bubble_hover(False)
+        self.app.processEvents()
+        self.assertEqual(widget._circle.mode(), pet_app.StatusCircle.MODE_HIDDEN)
+        self.assertEqual(bubble.width() - 2 * pet_app.BUBBLE_SHADOW_M, hidden_w)
 
     def test_click_actions_and_validation(self):
         widget = self.widget
@@ -294,27 +421,27 @@ class AppearanceAndPersistenceTests(WidgetTestBase):
 
         # Use a temporary pet root to exercise refresh/removal without touching repo assets.
         root = self.tmp / "pets_root"
-        src = HERE / "pets" / "yuexinmiao"
-        shutil.copytree(src, root / "pets" / "yuexinmiao")
+        src = HERE / "pets" / "stickman"
+        shutil.copytree(src, root / "pets" / "stickman")
         pet_app.APP_PETS_ROOT = root
         widget.refresh_pets()
-        self.assertEqual([p.name for p in widget.pets], ["yuexinmiao"])
-        self.assertEqual(widget.pet.name, "yuexinmiao")
+        self.assertEqual([p.name for p in widget.pets], ["stickman"])
+        self.assertEqual(widget.pet.name, "stickman")
 
-        copy_dir = root / "pets" / "yuexin-copy"
+        copy_dir = root / "pets" / "stickman-copy"
         shutil.copytree(src, copy_dir)
         import json
 
         meta_path = copy_dir / "pet.json"
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        meta["id"] = "yuexin-copy"
+        meta["id"] = "stickman-copy"
         meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
         widget.refresh_pets()
         self.assertEqual(len(widget.pets), 2)
 
-        shutil.rmtree(root / "pets" / "yuexinmiao")
+        shutil.rmtree(root / "pets" / "stickman")
         widget.refresh_pets()
-        self.assertEqual(widget.pet.name, "yuexin-copy")
+        self.assertEqual(widget.pet.name, "stickman-copy")
         shutil.rmtree(copy_dir)
         widget.refresh_pets()
         self.assertIsNone(widget.pet)
@@ -374,13 +501,15 @@ class SettingsDialogTests(WidgetTestBase):
 
     def test_action_draft_preview_then_save(self):
         dialog = self.open_dialog()
+        dialog.tabs.setCurrentIndex(1)  # 动作页，保证预览画布可见并真正走定时器
+        self.app.processEvents()
         self.assertFalse(dialog.save_actions_button.isEnabled())
         row = STANDARD_STATES.index("jumping")
         dialog.action_list.setCurrentRow(row)
         dialog.name_edit.setText("跳跳")
-        dialog.frames_spin.setValue(2)
+        self.select_combo_data(dialog.frames_combo, 2)
         dialog.frame_ms_spin.setValue(60)
-        dialog.duration_spin.setValue(0)
+        self.select_combo_data(dialog.duration_combo, 0)
         dialog.trigger_combo.setCurrentIndex(dialog.trigger_combo.findData("complete"))
         self.assertTrue(dialog._dirty)
         self.assertTrue(dialog.save_actions_button.isEnabled())
@@ -388,6 +517,13 @@ class SettingsDialogTests(WidgetTestBase):
         self.assertTrue(dialog.swap_undo_button.isEnabled())
         dialog._preview_current_action()
         self.app.processEvents()
+        self.assertEqual(dialog.preview.preview_info(), (2, 60, 120))
+        # 一轮 120ms 结束后应自动开始下一轮，而不是停在最后一帧。
+        deadline = time.monotonic() + 0.35
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            time.sleep(0.01)
+        self.assertTrue(dialog.preview.is_playing(), "预览播放完一轮后应自动循环")
         self.assertEqual(dialog.preview.preview_info(), (2, 60, 120))
 
         # Preview does not persist or alter the live runtime.
@@ -415,12 +551,60 @@ class SettingsDialogTests(WidgetTestBase):
         self.assertEqual(self.widget._playback.frame_count, 2)
         self.assertEqual(self.widget._specs["jumping"].name, "跳跳")
 
+    def test_action_frame_and_duration_are_option_only(self):
+        dialog = self.open_dialog()
+        dialog.tabs.setCurrentIndex(1)
+        dialog.action_list.setCurrentRow(STANDARD_STATES.index("waving"))
+        self.app.processEvents()
+        available = len(self.widget.pet.frame_cells["waving"])
+        self.assertGreater(available, 0)
+        frames = dialog.frames_combo
+        durations = dialog.duration_combo
+        self.assertFalse(frames.isEditable(), "帧数只能是选项，不能自由输入")
+        self.assertFalse(durations.isEditable(), "执行时长只能是选项，不能自由输入")
+        self.assertEqual(
+            [frames.itemData(i) for i in range(frames.count())],
+            [0] + list(range(1, available + 1)),
+        )
+        self.assertEqual(
+            [durations.itemData(i) for i in range(durations.count())],
+            list(DURATION_OPTION_MS),
+        )
+        self.select_combo_data(frames, 1)
+        self.select_combo_data(durations, 1000)
+        self.assertEqual(dialog._draft_actions["waving"]["frame_count"], 1)
+        self.assertEqual(dialog._draft_actions["waving"]["duration_ms"], 1000)
+        self.assertEqual(frames.currentText(), "1 帧")
+        self.assertEqual(durations.currentText(), "1 秒")
+        self.assertIn("单次播放 1000 ms", dialog.action_hint.text())
+        self.assertTrue(dialog._dirty)
+
+    def test_legacy_custom_values_are_preserved_as_options(self):
+        available = len(self.widget.pet.frame_cells["waving"])
+        self.assertGreater(available, 0)
+        actions = default_actions()
+        actions["waving"]["frame_count"] = available + 3
+        actions["waving"]["duration_ms"] = 750
+        self.assertTrue(self.widget.save_action_settings(actions))
+        dialog = self.open_dialog()
+        dialog.tabs.setCurrentIndex(1)
+        dialog.action_list.setCurrentRow(STANDARD_STATES.index("waving"))
+        self.app.processEvents()
+        self.assertEqual(dialog.frames_combo.currentData(), available + 3)
+        self.assertIn("已存", dialog.frames_combo.currentText())
+        self.assertIn(f"实际按 {available} 帧播放", dialog.frames_combo.currentText())
+        self.assertEqual(dialog.duration_combo.currentData(), 750)
+        self.assertIn("旧配置", dialog.duration_combo.currentText())
+        self.assertFalse(dialog._dirty, "仅打开设置不应把旧配置改成新档位")
+        self.assertEqual(dialog._draft_actions["waving"]["frame_count"], available + 3)
+        self.assertEqual(dialog._draft_actions["waving"]["duration_ms"], 750)
+
     def test_close_discards_unsaved_actions_and_reset_restores_defaults(self):
         dialog = self.open_dialog()
         row = STANDARD_STATES.index("waving")
         dialog.action_list.setCurrentRow(row)
         dialog.name_edit.setText("未保存名字")
-        dialog.frames_spin.setValue(1)
+        self.select_combo_data(dialog.frames_combo, 1)
         self.assertTrue(dialog._dirty)
         with patch.object(
             QMessageBox, "question", return_value=QMessageBox.StandardButton.Discard
@@ -491,12 +675,12 @@ class SettingsDialogTests(WidgetTestBase):
         with patch.object(pet_app, "save_config", return_value=False):
             dialog.mute_check.setChecked(False)
         self.assertIn("写入失败", dialog.action_status.text())
-        self.assertIn("#B42318", dialog.action_status.styleSheet())
+        self.assertIn("#EC1313", dialog.action_status.styleSheet())
         self.assertFalse(self.widget.config["muted"])  # applied for this run
 
-        dialog.frames_spin.setValue(1)
+        self.select_combo_data(dialog.frames_combo, 1)
         dialog._reset_current_action()
-        self.assertEqual(dialog.frames_spin.value(), 0)
+        self.assertEqual(dialog.frames_combo.currentData(), 0)
         self.assertEqual(dialog._draft_actions["waving"], default_actions()["waving"])
         self.assertFalse(dialog._dirty)
 
@@ -517,7 +701,7 @@ class SettingsDialogTests(WidgetTestBase):
         dialog = self.open_dialog()
         row = STANDARD_STATES.index("waving")
         dialog.action_list.setCurrentRow(row)
-        dialog.frames_spin.setValue(1)
+        self.select_combo_data(dialog.frames_combo, 1)
         dialog.frame_ms_spin.setValue(75)
         dialog._preview_current_action()
         self.assertEqual(dialog.preview.preview_info(), (1, 75, 75))
@@ -537,7 +721,7 @@ class SettingsDialogTests(WidgetTestBase):
         )
         self.app.processEvents()
         max_available = len(self.widget.pet.frame_cells["waving"])
-        dialog.frames_spin.setValue(max_available)
+        self.select_combo_data(dialog.frames_combo, max_available)
         dialog._preview_current_action()
         info = dialog.preview.preview_info()
         self.assertEqual(info[0], max_available)

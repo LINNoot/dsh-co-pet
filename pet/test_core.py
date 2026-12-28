@@ -16,6 +16,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 from animation_model import (  # noqa: E402
+    ERROR_MIN_VISIBLE_MS,
     STANDARD_STATES,
     TRIGGERS,
     ClipPlayback,
@@ -95,6 +96,25 @@ class AnimationModelTests(unittest.TestCase):
             resolve_actions(actions, counts)["jumping"].effective_duration_ms(), 900
         )
 
+    def test_error_auto_duration_has_visible_floor(self):
+        counts = {slot: 8 for slot in STANDARD_STATES}
+        actions = default_actions()
+        # 默认错误动作：8 帧 × 100ms 自然只有 800ms，自动档至少保持 3 秒。
+        spec = resolve_actions(actions, counts)["failed"]
+        self.assertEqual(spec.trigger, "error")
+        self.assertEqual(spec.frame_count, 8)
+        self.assertEqual(spec.effective_duration_ms(), ERROR_MIN_VISIBLE_MS)
+        # 用户显式选择的固定档位优先，不被下限覆盖。
+        actions["failed"]["duration_ms"] = 1000
+        self.assertEqual(
+            resolve_actions(actions, counts)["failed"].effective_duration_ms(), 1000
+        )
+        # 触发交换后，新的 error 槽位同样获得自动时长下限。
+        swapped = swap_trigger(default_actions(), "waving", "error")
+        moved = resolve_actions(swapped, counts)["waving"]
+        self.assertEqual(moved.trigger, "error")
+        self.assertEqual(moved.effective_duration_ms(), ERROR_MIN_VISIBLE_MS)
+
     def test_playback_loop_and_oneshot_timing(self):
         clock = 10.0
         loop = ClipPlayback(4, 100, None, clock)
@@ -142,6 +162,7 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(config["muted"])
         self.assertEqual(config["version"], 2)
         self.assertEqual(len(config["actions"]), 9)
+        self.assertEqual(config["pet"], "dsh-co", "出厂默认宠物应为 dsh-co")
 
     def test_normalize_clamps_corrupt_values(self):
         config = normalize_config(
@@ -207,10 +228,12 @@ class LoaderTests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
         cls.infos = scan_pets([HERE])
 
-    def test_scan_is_lazy_and_lists_both_pets(self):
+    def test_scan_is_lazy_and_lists_available_pets(self):
         names = [info.name for info in self.infos]
-        self.assertIn("yuexinmiao", names)
-        self.assertEqual(len(self.infos), 2)
+        self.assertIn("stickman", names)
+        self.assertIn("dsh-co", names)
+        # 用户可以删除/添加 pet/pets/ 下的宠物包，测试不绑定固定数量。
+        self.assertGreaterEqual(len(self.infos), 1)
         for info in self.infos:
             self.assertIsInstance(info, PetInfo)
             self.assertFalse(isinstance(info, Pet))

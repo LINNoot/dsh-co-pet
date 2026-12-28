@@ -6,8 +6,8 @@
 `benchmarks/results/python.json` 与 `benchmarks/results/node.json`。
 
 环境：Windows，Python 3.14.2，PySide6 6.11.1，Pillow 12.2.0，
-Node v24.14.1，DSH 0.4.0-rc.1，Qt 离屏平台。测试宠物包为仓库自带的
-`dpsk-girl`（v2，11 行）和 `yuexinmiao`。基线与新版各跑 3 轮（延迟每次
+Node v24.14.1，DSH 0.4.0-rc.1，Qt 离屏平台。测试时使用了 v2（11 行）与 v1（9 行）
+两种规格的宠物包。基线与新版各跑 3 轮（延迟每次
 25 个采样）取中位数；Node 通道吞吐各跑 5 轮取中位数。
 
 ## 结论摘要
@@ -132,10 +132,10 @@ python benchmarks/memory_probe.py --root . --variant new
 
 ## 6. 正确性验证
 
-- Python 核心/协议/界面测试：13 + 6 + 19 = **38 个 unittest**；另有旧版
-  `test_bubble.py`、`test_bubble_model.py`、`test_style.py` 中保留的气泡与
+- Python 核心/协议/界面测试：14 + 6 + 23 = **43 个 unittest**；另有
+  `test_bubble.py`、`test_bubble_model.py`、`test_style.py` 中的气泡与
   样式断言（脚本方式运行）全部通过。
-- Node：状态机 57 项、可见性 10 项、本机 TCP 通道 7 项，共 **74 项全部通过**。
+- Node：状态机 58 项、可见性 10 项、本机 TCP 通道 7 项，共 **75 项全部通过**。
 - DSH 0.4.0-rc.1 本机：`plugin_manager.install_bundle` 成功应用
   `dsh-pet-bridge@0.3.0`；Client 插槽 `sidebar.footer.action` 中
   `dsh-pet-toggle` 为 active；在真实 DSH 窗口点击该按钮后

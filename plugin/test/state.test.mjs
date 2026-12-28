@@ -2,6 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { PetBridgeState } from "../state.js";
+import { isRootSession } from "../index.js";
 
 /** 可控假时钟 + 假定时器队列。 */
 function makeHarness() {
@@ -66,6 +67,42 @@ test("启动时发送 SessionStart", () => {
   const { state, events } = h.makeState();
   state.onBoot();
   assert.deepEqual(events, [{ event: "SessionStart", detail: "DSH 已启动" }]);
+});
+
+test("DSH 0.4 顶层会话 header.delegationDepth=0 仍识别为顶层", () => {
+  // 真实 v4 会话头：顶层会话显式持久化 delegationDepth: 0，没有 origin。
+  const rootHeader = {
+    version: 4,
+    id: "session-root",
+    createdAt: 1792236436767,
+    isSeeded: false,
+    delegationDepth: 0,
+    agentPreset: "standard",
+  };
+  assert.equal(isRootSession({ header: rootHeader }), true);
+  assert.equal(
+    isRootSession({
+      header: { ...rootHeader, id: "session-child", delegationDepth: 1, origin: "subagent" },
+    }),
+    false,
+    "子代理 depth>=1 不是顶层",
+  );
+  assert.equal(
+    isRootSession({ header: { ...rootHeader, origin: "side", delegationDepth: 0 } }),
+    false,
+    "side 子会话不是顶层",
+  );
+  assert.equal(
+    isRootSession({ header: { ...rootHeader, origin: "rewind" } }),
+    false,
+    "rewind 子会话不是顶层",
+  );
+  assert.equal(
+    isRootSession({ header: { isSeeded: false } }),
+    true,
+    "旧版缺省 delegationDepth 的顶层会话仍兼容",
+  );
+  assert.equal(isRootSession(null), false);
 });
 
 test("用户消息 → UserPromptSubmit（running）", () => {
@@ -885,12 +922,12 @@ test("syncEvents：纯快照（不写历史/不回调），按 mode 生成同步
     reviewSnap.find((e) => e.event === "patch_apply").detail,
     "已应用代码变更",
   );
-  // waiting：AgentStop + SessionTitle
+  // waiting：SyncWaiting + SessionTitle（连接快照不能重新弹等待气泡）
   state.onSessionEvent(turnEnd("completed"));
   assert.equal(state.mode, "waiting");
   assert.deepEqual(
     state.syncEvents().map((e) => e.event),
-    ["SessionStart", "AgentStop", "SessionTitle"],
+    ["SessionStart", "SyncWaiting", "SessionTitle"],
   );
   // 无标题的新状态不包含 SessionTitle
   const h2 = makeHarness();
@@ -898,6 +935,6 @@ test("syncEvents：纯快照（不写历史/不回调），按 mode 生成同步
   state2.onSessionEvent(turnEnd("completed"));
   assert.deepEqual(
     state2.syncEvents().map((e) => e.event),
-    ["SessionStart", "AgentStop"],
+    ["SessionStart", "SyncWaiting"],
   );
 });

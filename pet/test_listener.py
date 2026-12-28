@@ -204,6 +204,18 @@ class ListenerTests(unittest.TestCase):
             )
         )
 
+    def test_sync_waiting_restores_mode_without_a_waiting_bubble(self):
+        client = self.connect()
+        self.send(client, "SyncWaiting", "等待你的输入")
+        self.assertTrue(
+            wait_until(
+                lambda: ("mode:waiting", "等待你的输入", "sync") in self.behaviors
+            )
+        )
+        self.assertNotIn(
+            ("trigger:permission", "等待你的输入", "activity"), self.behaviors
+        )
+
     def test_close_is_idempotent_and_releases_port(self):
         port = self.listener.port
         self.listener.close()

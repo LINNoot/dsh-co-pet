@@ -1,0 +1,1 @@
+测试菌（火柴人）由 scripts/make_stickman_pet.py 用代码绘制（Pillow 线条与圆），不是外部素材。8 列 × 9 行，192×208/格，透明背景。

@@ -3,7 +3,7 @@
 # 用法：
 #   powershell -ExecutionPolicy Bypass -File scripts/build.ps1
 #
-# 产出：dist/DshPet.exe（含 pets/assets/fonts 的目录需在 pet/ 下）
+# 产出：dist/DshPet.exe + dist/_internal/（onedir；启动/退出比 onefile 快）
 # 前置：Python 3.11+（自动检测：仓库 .venv → py 启动器 → 系统 python）
 param(
     [string]$Python = ""
@@ -22,8 +22,14 @@ if (-not $Python) {
         $pyLauncher = Get-Command py -ErrorAction SilentlyContinue
         if ($pyLauncher) {
             # py 启动器：取实际解释器路径（避免 3.x 选择歧义）
+            # 有些机器上 py.exe 存在但没有注册任何 Python 3 运行时；此时
+            # 需要静默回退到 PATH 上的 python.exe，不能让探测错误中止构建。
+            $oldErrorAction = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
             $probe = & py -3 -c "import sys; print(sys.executable)" 2>$null
-            if ($LASTEXITCODE -eq 0 -and $probe) { $Python = $probe.Trim() }
+            $probeExit = $LASTEXITCODE
+            $ErrorActionPreference = $oldErrorAction
+            if ($probeExit -eq 0 -and $probe) { $Python = $probe.Trim() }
         }
         if (-not $Python) {
             $sysPy = Get-Command python.exe -ErrorAction SilentlyContinue
@@ -52,30 +58,33 @@ $code = Invoke-Native { & $Python -m pip install --quiet pyinstaller 2>$null }
 if ($code -ne 0) { throw "pip install pyinstaller 失败（退出码 $code）" }
 
 Write-Host "==> PyInstaller 打包 DshPet.exe"
+$appIcon = Join-Path $PetDir "assets\DshPet.ico"
+if (-not (Test-Path -LiteralPath $appIcon)) {
+    throw "未找到应用图标: $appIcon（运行 python scripts\make_app_icon.py 生成）"
+}
 Push-Location $PetDir
 try {
-    # 数据目录按存在与否动态拼接（fonts/ 缺省时回退系统字体，属正常）
-    $dataArgs = @()
-    foreach ($dir in @("pets", "assets", "fonts")) {
-        if (Test-Path (Join-Path $PetDir $dir)) {
-            $dataArgs += "--add-data"
-            $dataArgs += "$dir;$dir"
-        }
-    }
+    # onedir：Python/Qt 运行库只解包一次到 _internal，启动不再像 onefile
+    # 那样每次把整包释放到临时目录。pets/assets 由下方复制到 exe 同级目录。
     $pyArgs = @(
-        "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile", "--windowed",
-        "--name", "DshPet",
+        "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir", "--windowed",
+        "--name", "DshPet", "--icon", $appIcon,
         "--hidden-import", "pet_settings", "--hidden-import", "animation_model",
         "--hidden-import", "pet_config", "--hidden-import", "pet_log"
     )
-    $code = Invoke-Native { & $Python @pyArgs @dataArgs pet_app.py }
+    $code = Invoke-Native { & $Python @pyArgs pet_app.py }
     if ($code -ne 0) { throw "PyInstaller 失败（退出码 $code）" }
 } finally {
     Pop-Location
 }
 
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
-Copy-Item (Join-Path $PetDir "dist\DshPet.exe") $DistDir -Force
+$builtDir = Join-Path $PetDir "dist\DshPet"
+$builtExe = Join-Path $builtDir "DshPet.exe"
+if (-not (Test-Path $builtExe)) { throw "PyInstaller 未生成预期的 onedir 产物: $builtExe" }
+$staleInternal = Join-Path $DistDir "_internal"
+if (Test-Path $staleInternal) { Remove-Item $staleInternal -Recurse -Force }
+Copy-Item (Join-Path $builtDir "*") $DistDir -Recurse -Force
 foreach ($dir in @("pets", "assets", "fonts")) {
     $src = Join-Path $PetDir $dir
     if (Test-Path $src) {
@@ -87,4 +96,4 @@ foreach ($dir in @("pets", "assets", "fonts")) {
 
 Write-Host ""
 Write-Host "打包完成：$DistDir\DshPet.exe" -ForegroundColor Green
-Write-Host "便携目录已包含 pets/ 与 assets/：整个 dist/ 目录可直接运行或替换部署目录。" -ForegroundColor Green
+Write-Host "便携目录已包含 _internal/、pets/ 与 assets/：整个 dist/ 目录可直接运行或替换部署目录。" -ForegroundColor Green

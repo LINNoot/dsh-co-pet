@@ -45,11 +45,12 @@ from pet_config import (
 from pet_loader import Pet, PetInfo, inspect_pet, load_pet, scan_pets
 from pet_log import configure as configure_log
 from pet_log import log as _log
-from pet_style import FONT_FAMILIES, apply_codex_style
+from pet_style import FONT_FAMILIES, apply_dsh_style
 from PySide6.QtCore import QPoint, QRect, QRectF, QSharedMemory, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QAction,
     QColor,
+    QFont,
     QFontMetrics,
     QIcon,
     QPainter,
@@ -75,18 +76,20 @@ else:
 CONFIG_FILE = APP_DIR / "pet_config.json"
 APP_PETS_ROOT = APP_DIR
 
-# —— 气泡排版（保持旧版视觉规格）——
+# —— 气泡排版（DSH 圆角卡片，14px 标题 / 13px 摘要）——
 BUBBLE_MAX_WIDTH = 480
-BUBBLE_PAD_X = 12
-BUBBLE_PAD_TOP = 5
-BUBBLE_PAD_BOTTOM = 6
-BUBBLE_TITLE_H = 19
-BUBBLE_LINE_H = 18
-BUBBLE_GAP = 0
+BUBBLE_RADIUS = 14
+BUBBLE_PAD_X = 16
+BUBBLE_PAD_TOP = 12
+BUBBLE_PAD_BOTTOM = 12
+BUBBLE_TITLE_H = 20
+BUBBLE_LINE_H = 19
+BUBBLE_GAP = 2
 BUBBLE_SHADOW_M = 20
-BUBBLE_SHADOW_EXTRA = 6
+BUBBLE_SHADOW_EXTRA = 8
 BUBBLE_CIRCLE_D = 36
 BUBBLE_CIRCLE_GAP = 6
+BUBBLE_CIRCLE_INSET = 12
 EDGE_MARGIN = 12
 
 
@@ -128,6 +131,7 @@ class BubbleModel:
         self.phrase = self.PHRASE_EXECUTING
         self.body = ""
         self.body_color = None
+        self.status = "ok"
         self.completed = False
         self.visible = True
 
@@ -180,7 +184,7 @@ class BubbleModel:
     def set_done(self, summary: str = ""):
         self.completed = True
         self.phrase = self.PHRASE_DONE
-        self.status = "ok"
+        self.status = "done"
         self.body = summary
         self.body_color = Bubble.COLOR_BODY_GRAY
         self.visible = True
@@ -188,6 +192,16 @@ class BubbleModel:
     def clear_completed(self):
         self.completed = False
         self.visible = False
+
+    def reset(self):
+        """Clear all session-bound content when DSH (re)connects."""
+        self.title = ""
+        self.phrase = ""
+        self.body = ""
+        self.status = "ok"
+        self.body_color = None
+        self.visible = False
+        self.completed = False
 
 
 class StatusCircle(QLabel):
@@ -200,9 +214,9 @@ class StatusCircle(QLabel):
     MODE_INTERRUPT = "interrupt"
 
     COLORS: ClassVar[dict[str, tuple[QColor, QColor]]] = {
-        MODE_DONE: (QColor("#C7F0D4"), QColor("#22C55E")),
-        MODE_ERROR: (QColor("#FDE2E2"), QColor("#F04438")),
-        MODE_INTERRUPT: (QColor("#E9E9E9"), QColor("#5F6672")),
+        MODE_DONE: (QColor("#E6FAED"), QColor("#22C55E")),
+        MODE_ERROR: (QColor("#FEE2E2"), QColor("#EC1313")),
+        MODE_INTERRUPT: (QColor("#EBEEF2"), QColor("#61666B")),
     }
 
     def __init__(self, parent=None):
@@ -248,7 +262,7 @@ class StatusCircle(QLabel):
         if self._mode == self.MODE_HIDDEN:
             painter.end()
             return
-        bg, fg = self.COLORS.get(self._mode, (QColor("#E9E9E9"), QColor("#666666")))
+        bg, fg = self.COLORS.get(self._mode, (QColor("#EBEEF2"), QColor("#61666B")))
         painter.setPen(Qt.PenStyle.NoPen)
         if self._hovered:
             halo = QRect(-2, -2, BUBBLE_CIRCLE_D + 4, BUBBLE_CIRCLE_D + 4)
@@ -288,7 +302,7 @@ class StatusCircle(QLabel):
 
 
 class BubbleCard(QWidget):
-    """白色胶囊气泡卡片：两端半圆，纯白不透明。"""
+    """DSH 风格的白色圆角卡片：细边框 + BUBBLE_RADIUS(14px) 圆角。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -297,11 +311,13 @@ class BubbleCard(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        body = QRect(0, 0, self.width(), self.height())
-        radius = body.height() / 2.0
+        body = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
         path = QPainterPath()
-        path.addRoundedRect(QRectF(body), radius, radius)
+        path.addRoundedRect(body, BUBBLE_RADIUS, BUBBLE_RADIUS)
         painter.fillPath(path, QColor(255, 255, 255, 255))
+        painter.setPen(QPen(QColor(0, 0, 0, 26), 1.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(path)
         painter.end()
 
 
@@ -311,11 +327,12 @@ class Bubble(QWidget):
     clicked = Signal()
     hoverChanged = Signal(bool)
 
-    COLOR_OK = QColor("#10A37F")
-    COLOR_WARN = QColor("#FFB000")
-    COLOR_ERROR = QColor("#F04438")
-    COLOR_BODY_GRAY = QColor("#8A8F98")
-    TITLE_COLOR = QColor("#1F2328")
+    COLOR_OK = QColor("#4176E6")       # DSH deepseek-500：进行中的活动状态
+    COLOR_DONE = QColor("#22C55E")     # DSH green-500
+    COLOR_WARN = QColor("#DD8629")     # DSH amber-600（state-warn-label）
+    COLOR_ERROR = QColor("#EC1313")    # DSH red-600（state-error-primary）
+    COLOR_BODY_GRAY = QColor("#61666B")  # DSH neutral-bluish-700
+    TITLE_COLOR = QColor("#0F1115")    # DSH neutral-bluish-1000
 
     def __init__(self, parent=None):
         super().__init__(None)
@@ -329,16 +346,16 @@ class Bubble(QWidget):
         self._status = ""
         self._summary = ""
         self._status_color = self.COLOR_OK
-        self._body_color = self.COLOR_OK
+        self._body_color = self.COLOR_BODY_GRAY
         self._hovered = False
         self._render_key: tuple | None = None
 
         self._shadow_card = BubbleCard(self)
         self._shadow_card.setGeometry(BUBBLE_SHADOW_M, BUBBLE_SHADOW_M, 100, 40)
         shadow = QGraphicsDropShadowEffect(self._shadow_card)
-        shadow.setBlurRadius(16)
-        shadow.setOffset(0, 4)
-        shadow.setColor(QColor(0, 0, 0, 60))
+        shadow.setBlurRadius(24)
+        shadow.setOffset(0, 6)
+        shadow.setColor(QColor(15, 17, 21, 34))
         self._shadow_card.setGraphicsEffect(shadow)
 
         self._card = QWidget(self)
@@ -347,17 +364,17 @@ class Bubble(QWidget):
 
         self._title_label = QLabel(self._card)
         self._title_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self._title_label.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
+        self._title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         title_font = self._title_label.font()
-        title_font.setPixelSize(13)
-        title_font.setBold(True)
+        title_font.setPixelSize(14)
+        title_font.setWeight(QFont.Weight.DemiBold)
         title_font.setFamilies(FONT_FAMILIES)
         self._title_label.setFont(title_font)
         self._title_label.setTextFormat(Qt.TextFormat.RichText)
 
         self._body_label = QLabel(self._card)
         self._body_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self._body_label.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
+        self._body_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         body_font = self._body_label.font()
         body_font.setPixelSize(13)
         body_font.setFamilies(FONT_FAMILIES)
@@ -401,19 +418,24 @@ class Bubble(QWidget):
         elif status == "error":
             status_color = self.COLOR_ERROR
             resolved_body = body_color if body_color is not None else self.COLOR_ERROR
+        elif status == "done":
+            status_color = self.COLOR_DONE
+            resolved_body = body_color if body_color is not None else self.COLOR_BODY_GRAY
         elif status == "paused":
             status_color = self.COLOR_BODY_GRAY
-            resolved_body = self.COLOR_BODY_GRAY
+            resolved_body = body_color if body_color is not None else self.COLOR_BODY_GRAY
         else:
             status_color = self.COLOR_OK
-            resolved_body = body_color if body_color is not None else self.COLOR_OK
+            resolved_body = body_color if body_color is not None else self.COLOR_BODY_GRAY
 
+        circle_visible = self.circle.mode() != StatusCircle.MODE_HIDDEN
         render_key = (
             title,
             status_phrase,
             body,
             status,
             resolved_body.name() if isinstance(resolved_body, QColor) else None,
+            circle_visible,
         )
         if render_key == self._render_key:
             return False
@@ -425,47 +447,52 @@ class Bubble(QWidget):
         self._body_color = resolved_body
 
         total_max_w = BUBBLE_MAX_WIDTH
-        circle_space = BUBBLE_CIRCLE_D + BUBBLE_CIRCLE_GAP
+        # Only reserve room for the status circle when it is actually shown.
+        # Otherwise the card would carry an empty right column and the text
+        # would look left-heavy.
+        circle_space = (
+            BUBBLE_CIRCLE_D + BUBBLE_CIRCLE_GAP if circle_visible else 0
+        )
         body_max_w = total_max_w - 2 * BUBBLE_PAD_X - circle_space
 
         title_fm = self._title_label.fontMetrics()
         body_fm = self._body_label.fontMetrics()
         status_font = self._body_label.font()
-        status_font.setPixelSize(13)
-        status_font.setBold(True)
+        status_font.setPixelSize(14)
+        status_font.setWeight(QFont.Weight.DemiBold)
         status_fm = QFontMetrics(status_font)
 
         status_seg = " · " + status_phrase if status_phrase else ""
         status_w = status_fm.horizontalAdvance(status_seg) if status_seg else 0
 
-        title_max = max(30, body_max_w - status_w)
+        title_max = max(0, body_max_w - status_w)
         title = self._elide_line(title_fm, title, title_max)
         title_w = title_fm.horizontalAdvance(title)
 
         body = self._elide_line(body_fm, body, body_max_w)
         body_w = body_fm.horizontalAdvance(body)
 
+        content_w = max(title_w + status_w, body_w)
+        min_width = 2 * BUBBLE_PAD_X + circle_space + 24
         width = max(
-            56,
-            min(
-                total_max_w,
-                max(title_w + status_w, body_w) + 2 * BUBBLE_PAD_X + circle_space,
-            ),
+            min_width,
+            min(total_max_w, content_w + 2 * BUBBLE_PAD_X + circle_space),
         )
+        text_area_w = width - 2 * BUBBLE_PAD_X - circle_space
 
         esc_title = html.escape(title)
         esc_status = html.escape(status_phrase)
         rich = (
-            f'<span style="color:{self.TITLE_COLOR.name()}; font-size:13px; font-weight:bold;">{esc_title}</span>'
+            f'<span style="color:{self.TITLE_COLOR.name()}; font-size:14px; font-weight:600;">{esc_title}</span>'
         )
         if status_phrase:
             rich += (
-                f'<span style="color:{self._status_color.name()}; font-size:13px; font-weight:bold;"> · {esc_status}</span>'
+                f'<span style="color:{self._status_color.name()}; font-size:14px; font-weight:600;"> · {esc_status}</span>'
             )
         self._title_label.setText(rich)
 
         cursor_y = BUBBLE_PAD_TOP
-        self._title_label.setGeometry(BUBBLE_PAD_X, cursor_y, width - 2 * BUBBLE_PAD_X, BUBBLE_TITLE_H)
+        self._title_label.setGeometry(BUBBLE_PAD_X, cursor_y, text_area_w, BUBBLE_TITLE_H)
         cursor_y += BUBBLE_TITLE_H
 
         body_h = BUBBLE_LINE_H
@@ -473,7 +500,7 @@ class Bubble(QWidget):
             self._body_label.setStyleSheet(f"color: {self._body_color.name()}; background: transparent;")
             self._body_label.setText(body)
             self._body_label.setGeometry(
-                BUBBLE_PAD_X, cursor_y + BUBBLE_GAP, width - 2 * BUBBLE_PAD_X, body_h
+                BUBBLE_PAD_X, cursor_y + BUBBLE_GAP, text_area_w, body_h
             )
             cursor_y += BUBBLE_GAP + body_h
         else:
@@ -486,9 +513,8 @@ class Bubble(QWidget):
         self._shadow_card.setGeometry(BUBBLE_SHADOW_M, BUBBLE_SHADOW_M, width, height)
         self._card.setGeometry(BUBBLE_SHADOW_M, BUBBLE_SHADOW_M, width, height)
 
-        radius = height / 2.0
         self.circle.move(
-            int(width - radius - BUBBLE_CIRCLE_D / 2.0),
+            int(width - BUBBLE_CIRCLE_INSET - BUBBLE_CIRCLE_D),
             int((height - BUBBLE_CIRCLE_D) / 2.0),
         )
         self.update()
@@ -767,6 +793,17 @@ class PetWidget(QWidget):
         self._business_state = fallback
         slot = self._trigger_to_slot.get(trigger, trigger)
         self._start_playback(slot, loop=False, force=True)
+        actual = self._playback_slot or slot
+        spec = self._specs.get(actual)
+        _log(
+            f"一次性触发 {trigger} -> {actual}"
+            + (
+                f"（{spec.frame_count} 帧 × {spec.frame_ms} ms，"
+                f"{spec.effective_duration_ms()} ms，fallback={fallback}）"
+                if spec is not None
+                else f"（无可用动作，fallback={fallback}）"
+            )
+        )
         self._refresh_circle_business()
 
     def _play_manual_slot(self, slot: str, active_kind: str) -> None:
@@ -794,6 +831,19 @@ class PetWidget(QWidget):
     def _reset_completion_state(self) -> None:
         self._completed = False
         self._completed_timers_stop()
+
+    def _reset_session_display(self) -> None:
+        """Drop stale bubble/task data on a fresh session connection."""
+        self._task_text = ""
+        self._action_text = ""
+        self._action_status = "ok"
+        self._has_ai_summary = False
+        self._ai_summary_text = ""
+        self._interrupted = False
+        self._deferred_once = None
+        self._completed_timed_out = False
+        self._model.reset()
+        self._bubble.hide()
 
     def _completed_timers_stop(self) -> None:
         self._completed_timer.stop()
@@ -834,6 +884,16 @@ class PetWidget(QWidget):
             self._mark_completed()
             return
         self._reset_completion_state()
+        if source == "session":
+            self._reset_session_display()
+        if source == "sync":
+            # A reconnect snapshot restores the animation only.  It must not
+            # make a waiting bubble linger until the next real event.
+            self._set_mode(state, force=True)
+            self._model.visible = False
+            self._refresh_circle_business()
+            self._update_bubble()
+            return
         if self._press_active and not self._drag_active:
             # a press on the pet takes precedence; state still updates in model
             pass
@@ -852,6 +912,8 @@ class PetWidget(QWidget):
             elif self._action_text and self._action_text != " ":
                 self._model.set_activity(self._action_text, self._action_status)
             else:
+                if not self._model.phrase:
+                    self._model.phrase = BubbleModel.PHRASE_EXECUTING
                 self._model.visible = True
         elif state == "review":
             self._model.set_review()
@@ -975,7 +1037,11 @@ class PetWidget(QWidget):
         self._update_bubble()
 
     def _on_bubble_hover(self, hovered: bool):
+        self._bubble._hovered = bool(hovered)
         self._refresh_circle_business()
+        # The interrupt circle only exists while hovered; re-layout so the card
+        # tightens when it disappears and opens a slot when it appears.
+        self._update_bubble()
 
     def _close_completed(self):
         self._completed = False
@@ -1005,11 +1071,16 @@ class PetWidget(QWidget):
         self._circle.set_mode(mode)
 
     def _sync_bubble_pos(self):
-        visual_w = self._bubble.width() - 2 * BUBBLE_SHADOW_M
-        visual_h = self._bubble.height() - 2 * BUBBLE_SHADOW_M
-        x = self.x() + self.width() - int(visual_w * 0.7) - BUBBLE_SHADOW_M
-        y = self.y() - visual_h + 8 - BUBBLE_SHADOW_M
-        self._bubble.move(x, y)
+        card_w = self._bubble.width() - 2 * BUBBLE_SHADOW_M
+        card_h = self._bubble.height() - 2 * BUBBLE_SHADOW_M - BUBBLE_SHADOW_EXTRA
+        card_x = self.x() + (self.width() - card_w) // 2
+        card_y = self.y() - card_h
+        screen = self.screen()
+        if screen is not None:
+            area = screen.availableGeometry()
+            card_x = max(area.left(), min(card_x, area.right() - card_w + 1))
+            card_y = max(area.top(), min(card_y, area.bottom() - card_h + 1))
+        self._bubble.move(card_x - BUBBLE_SHADOW_M, card_y - BUBBLE_SHADOW_M)
 
     def moveEvent(self, event):
         super().moveEvent(event)
@@ -1637,7 +1708,7 @@ def main(argv: list[str] | None = None) -> int:
     configure_log(args.debug)
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
-    apply_codex_style(app, [APP_DIR, APP_DIR / "assets"])
+    apply_dsh_style(app, [APP_DIR, APP_DIR / "assets"])
 
     config = load_config(args.config, logger=lambda msg: _log(msg, force=True))
     if args.pet is not None:

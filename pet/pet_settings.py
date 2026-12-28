@@ -14,8 +14,8 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from PySide6.QtCore import QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import QColor, QDesktopServices, QPainter, QPixmap
+from PySide6.QtCore import QRectF, QSize, Qt, QTimer, QUrl
+from PySide6.QtGui import QColor, QDesktopServices, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -40,8 +40,6 @@ from PySide6.QtWidgets import (
 )
 
 from animation_model import (
-    DURATION_MAX,
-    DURATION_MIN,
     FRAME_MS_MAX,
     FRAME_MS_MIN,
     SLOT_LABELS,
@@ -59,6 +57,28 @@ from pet_loader import frame_image, thumbnail_for
 
 if TYPE_CHECKING:
     from pet_app import PetWidget
+
+
+# 执行时长的固定档位（毫秒）。0 = 自动（帧数 × 单帧时长）。
+# 设置页只允许从这些档位中选择；旧配置里的其他值会以“旧配置”选项保留。
+DURATION_OPTION_MS: tuple[int, ...] = (
+    0,
+    200,
+    500,
+    1000,
+    2000,
+    3000,
+    5000,
+    10000,
+    30000,
+    60000,
+)
+
+
+def _duration_label(ms: int) -> str:
+    if ms <= 0:
+        return "自动（帧数 × 单帧时长）"
+    return f"{ms / 1000:g} 秒"
 
 
 class ActionPreview(QWidget):
@@ -105,7 +125,7 @@ class ActionPreview(QWidget):
         self._playback = None
 
     def is_playing(self) -> bool:
-        return self._playback is not None and not self._playback.ended
+        return self._playback is not None
 
     def preview_info(self) -> tuple[int, int, int]:
         """Return (frame_count, frame_ms, duration_ms) of the last play call."""
@@ -129,7 +149,18 @@ class ActionPreview(QWidget):
             self._frame_index = self._playback.index
             self.update()
         if self._playback.ended:
-            self._playback = None
+            # 设置页预览按轮循环：每轮仍严格使用配置的帧数/单帧时长/执行时长，
+            # 一轮结束后从第一帧重新开始，直到切换动作、停止或隐藏。
+            playback = self._playback
+            self._playback = ClipPlayback(
+                playback.frame_count,
+                playback.frame_ms,
+                max(1, self._last_total_ms),
+                now,
+            )
+            self._frame_index = 0
+            self.update()
+            self._schedule()
             return
         self._schedule()
 
@@ -144,16 +175,16 @@ class ActionPreview(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#F1F7F4"))
-        painter.drawRoundedRect(self.rect(), 12, 12)
+        painter.setPen(QPen(QColor(0, 0, 0, 26), 1.0))
+        painter.setBrush(QColor("#F9FAFB"))
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 12, 12)
         if self._frames:
             pixmap = self._frames[self._frame_index % len(self._frames)]
             x = (self.width() - pixmap.width()) // 2
             y = (self.height() - pixmap.height()) // 2
             painter.drawPixmap(x, y, pixmap)
         elif self._message:
-            painter.setPen(QColor("#5F6672"))
+            painter.setPen(QColor("#61666B"))
             painter.drawText(
                 self.rect().adjusted(12, 12, -12, -12),
                 Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
@@ -395,13 +426,13 @@ class PetSettingsDialog(QDialog):
         form.addWidget(self.trigger_combo, 1, 1, 1, 3)
 
         form.addWidget(QLabel("播放帧数"), 2, 0)
-        self.frames_spin = QSpinBox()
-        self.frames_spin.setMinimum(0)
-        self.frames_spin.setMaximum(8)
-        self.frames_spin.setSpecialValueText("全部可用帧")
-        self.frames_spin.setSuffix(" 帧")
-        self.frames_spin.setToolTip("从该动作的第一帧开始播放这么多帧；0 表示自动使用全部可用帧。")
-        form.addWidget(self.frames_spin, 2, 1)
+        self.frames_combo = QComboBox()
+        self.frames_combo.setEditable(False)
+        self.frames_combo.setAccessibleName("播放帧数")
+        self.frames_combo.setToolTip(
+            "从该动作第一帧开始播放；只能选择“全部可用帧”或当前宠物实际帧数，不能输入任意数值。"
+        )
+        form.addWidget(self.frames_combo, 2, 1)
         self.frames_available = QLabel("当前形象最多 0 帧")
         self.frames_available.setObjectName("PetHintLabel")
         form.addWidget(self.frames_available, 2, 2, 1, 2)
@@ -415,12 +446,15 @@ class PetSettingsDialog(QDialog):
         form.addWidget(QLabel("范围 40–2000 ms"), 3, 2, 1, 2)
 
         form.addWidget(QLabel("执行时长"), 4, 0)
-        self.duration_spin = QSpinBox()
-        self.duration_spin.setRange(0, DURATION_MAX)
-        self.duration_spin.setSingleStep(100)
-        self.duration_spin.setSpecialValueText("自动（帧数 × 单帧时长）")
-        self.duration_spin.setSuffix(" ms")
-        form.addWidget(self.duration_spin, 4, 1)
+        self.duration_combo = QComboBox()
+        self.duration_combo.setEditable(False)
+        self.duration_combo.setAccessibleName("执行时长")
+        for ms in DURATION_OPTION_MS:
+            self.duration_combo.addItem(_duration_label(ms), ms)
+        self.duration_combo.setToolTip(
+            "只能选择“自动”或固定时长档位；仅一次性动作/点击/悬停/预览使用。"
+        )
+        form.addWidget(self.duration_combo, 4, 1)
         form.addWidget(QLabel("仅一次性动作/预览使用"), 4, 2, 1, 2)
         form.setColumnStretch(1, 1)
         editor_layout.addLayout(form)
@@ -534,19 +568,19 @@ class PetSettingsDialog(QDialog):
 
         self.name_edit.textChanged.connect(self._on_name_changed)
         self.trigger_combo.currentIndexChanged.connect(self._on_trigger_changed)
-        self.frames_spin.valueChanged.connect(self._on_frames_changed)
+        self.frames_combo.currentIndexChanged.connect(self._on_frames_changed)
         self.frame_ms_spin.valueChanged.connect(self._on_frame_ms_changed)
-        self.duration_spin.valueChanged.connect(self._on_duration_changed)
+        self.duration_combo.currentIndexChanged.connect(self._on_duration_changed)
 
     def _schedule_persist(self) -> None:
         self._persist_timer.start(220)
 
     def _set_status(self, text: str, level: str = "ok") -> None:
         colors = {
-            "ok": "#17805F",
-            "warn": "#B26A00",
-            "error": "#B42318",
-            "muted": "#6A737D",
+            "ok": "#233C2C",       # DSH green-900（亮绿用于图标/圆点，文字用深绿）
+            "warn": "#DD8629",     # DSH amber-600（state-warn-label）
+            "error": "#EC1313",    # DSH red-600（state-error-primary）
+            "muted": "#61666B",    # DSH neutral-bluish-700
         }
         self.action_status.setStyleSheet(
             f"color: {colors.get(level, colors['ok'])}; font-size: 12px;"
@@ -804,31 +838,76 @@ class PetSettingsDialog(QDialog):
             self._set_combo_data(self.trigger_combo, str(action.get("trigger") or "idle"))
             available = self._available_frames(slot)
             max_frames = max(0, min(64, available))
-            self.frames_spin.setMaximum(max_frames)
             stored = int(action.get("frame_count") or 0)
-            self.frames_spin.setValue(0 if stored == 0 else max(1, min(stored, max_frames)))
+            self.frames_combo.blockSignals(True)
+            try:
+                self.frames_combo.clear()
+                self.frames_combo.addItem("全部可用帧", 0)
+                for count in range(1, max_frames + 1):
+                    self.frames_combo.addItem(f"{count} 帧", count)
+                if stored != 0 and stored > max_frames:
+                    if max_frames <= 0:
+                        legacy_label = f"已存 {stored} 帧（当前无可用帧）"
+                    else:
+                        legacy_label = f"已存 {stored} 帧（实际按 {max_frames} 帧播放）"
+                    self.frames_combo.addItem(legacy_label, stored)
+                index = self.frames_combo.findData(stored)
+                self.frames_combo.setCurrentIndex(index if index >= 0 else 0)
+            finally:
+                self.frames_combo.blockSignals(False)
+            self.frames_combo.setEnabled(available > 0)
             if self._owner.pet is None:
                 frames_text = "尚未加载宠物"
+            elif available <= 0:
+                frames_text = "当前这一帧行没有可用帧"
             elif stored > available and available > 0:
                 frames_text = f"当前最多 {available} 帧；已存 {stored} 帧，实际按 {max_frames} 帧播放"
             else:
-                frames_text = f"当前形象最多 {available} 帧"
+                frames_text = f"当前最多 {available} 帧"
             self.frames_available.setText(frames_text)
             self.frame_ms_spin.setValue(int(action.get("frame_ms") or 100))
-            self.duration_spin.setValue(int(action.get("duration_ms") or 0))
+            self._populate_duration_combo(
+                int(action.get("duration_ms") or 0), str(action.get("trigger") or "")
+            )
             self.preview_button.setEnabled(self._owner.pet is not None and available > 0)
             self.action_hint.setText(self._action_hint(slot, action))
         finally:
             self._loading = False
 
+    def _populate_duration_combo(self, stored: int, trigger: str = "") -> None:
+        """Fill allowed duration presets, preserving an imported custom value."""
+        self.duration_combo.blockSignals(True)
+        try:
+            self.duration_combo.clear()
+            for ms in DURATION_OPTION_MS:
+                label = _duration_label(ms)
+                if ms == 0 and trigger == "error":
+                    label = "自动（错误至少 3 秒）"
+                self.duration_combo.addItem(label, ms)
+            if stored not in DURATION_OPTION_MS:
+                self.duration_combo.addItem(
+                    f"旧配置：{_duration_label(stored)}", stored
+                )
+            index = self.duration_combo.findData(stored)
+            self.duration_combo.setCurrentIndex(index if index >= 0 else 0)
+        finally:
+            self.duration_combo.blockSignals(False)
+
     def _action_hint(self, slot: str, action: dict[str, Any]) -> str:
         trigger = action.get("trigger")
         sprite = SLOT_LABELS.get(slot, slot)
         if trigger in ("permission", "complete", "error"):
-            base = (
-                f"精灵动作「{sprite}」会在「{TRIGGER_LABELS.get(trigger, trigger)}」时一次性播放；"
-                "执行时长填 0 时自动按“帧数 × 单帧时长”计算，正数时按该时长播放后回到当前状态。"
-            )
+            if trigger == "error":
+                base = (
+                    f"精灵动作「{sprite}」会在「{TRIGGER_LABELS.get(trigger, trigger)}」时一次性播放；"
+                    "错误动画选“自动”时至少保持 3 秒（不足时循环失败帧），"
+                    "选固定档位时按该时长播放后回到当前状态。"
+                )
+            else:
+                base = (
+                    f"精灵动作「{sprite}」会在「{TRIGGER_LABELS.get(trigger, trigger)}」时一次性播放；"
+                    "执行时长选“自动”时按“帧数 × 单帧时长”计算，选固定档位时按该时长播放后回到当前状态。"
+                )
         else:
             base = (
                 f"精灵动作「{sprite}」由「{TRIGGER_LABELS.get(trigger, trigger)}」触发并持续循环；"
@@ -944,8 +1023,11 @@ class PetSettingsDialog(QDialog):
         self._mark_dirty()
         self._set_status("已撤销最近一次触发条件交换（仍需保存动作设置）。", "warn")
 
-    def _on_frames_changed(self, value: int) -> None:
+    def _on_frames_changed(self, _index: int) -> None:
         if self._loading:
+            return
+        value = self.frames_combo.currentData()
+        if value is None:
             return
         self._draft_actions[self._current_slot]["frame_count"] = int(value)
         self._action_hint_after_change()
@@ -958,19 +1040,14 @@ class PetSettingsDialog(QDialog):
         self._action_hint_after_change()
         self._mark_dirty()
 
-    def _on_duration_changed(self, value: int) -> None:
+    def _on_duration_changed(self, _index: int) -> None:
         if self._loading:
             return
-        if 0 < value < DURATION_MIN:
-            # Match normalize_actions' guard in the UI so saving never silently
-            # changes a typed value (e.g. 50 ms -> 200 ms).
-            self._loading = True
-            try:
-                self.duration_spin.setValue(DURATION_MIN)
-            finally:
-                self._loading = False
-            value = DURATION_MIN
+        value = self.duration_combo.currentData()
+        if value is None:
+            return
         self._draft_actions[self._current_slot]["duration_ms"] = int(value)
+        self._action_hint_after_change()
         self._mark_dirty()
 
     def _action_hint_after_change(self) -> None:
@@ -1015,7 +1092,7 @@ class PetSettingsDialog(QDialog):
         self.preview.play(frames, spec.frame_ms, duration)
         self.preview_label.setText(
             f"{spec.name}：{spec.frame_count} 帧 × {spec.frame_ms} ms，"
-            f"一次播放 {duration} ms（可反复点预览）"
+            f"每轮 {duration} ms，自动循环播放（再次点预览会从第一帧重播）"
         )
 
     def _reset_current_action(self) -> None:

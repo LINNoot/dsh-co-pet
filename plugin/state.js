@@ -463,7 +463,7 @@ export class PetBridgeState {
    *   2. 按当前展示态：
    *        running → AgentStart；
    *        review  → AgentStart + patch_apply（恢复“已应用代码变更”的审阅态）；
-   *        waiting → AgentStop；
+   *        waiting → SyncWaiting（只恢复等待动作，不重新弹出等待气泡）；
    *   3. 重发 taskTitle（如有）→ SessionTitle。
    * @returns {Array<{event: string, detail: string}>}
    */
@@ -475,7 +475,11 @@ export class PetBridgeState {
       out.push({ event: "AgentStart", detail: "任务进行中" });
       out.push({ event: "patch_apply", detail: "已应用代码变更" });
     } else if (this.mode === "waiting") {
-      out.push({ event: "AgentStop", detail: "等待你的输入" });
+      // This is a connection snapshot, not a live AgentStop event. Sending
+      // AgentStop here made a freshly restarted pet resurrect a waiting
+      // bubble that had no timer to hide it. The pet treats SyncWaiting as
+      // "restore animation only"; real AgentStop events still show the bubble.
+      out.push({ event: "SyncWaiting", detail: "等待你的输入" });
     }
     if (this.taskTitle) {
       out.push({ event: "SessionTitle", detail: this.taskTitle });
